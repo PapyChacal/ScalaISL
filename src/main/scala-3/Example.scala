@@ -8,8 +8,8 @@ object Example:
     assert(IslSize.Error.toLongOption.isEmpty)
     given ctx: Ctx = Ctx()
     val basicSet = BasicSet("{ [i, j] : 0 <= i <= 2 and 0 <= j <= 2 }")
-    assert(basicSet.isEmpty() == IslBool.False)
-    val set = basicSet.toSet()
+    assert(basicSet.isEmpty == IslBool.False)
+    val set = basicSet.toSet
     var points = 0
     val status = set.foreachPoint((_, _) => {
       points += 1

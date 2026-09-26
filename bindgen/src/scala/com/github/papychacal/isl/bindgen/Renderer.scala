@@ -142,7 +142,7 @@ object ScalaRenderer:
         contextExpression(objectType, "handle.pointer", contextGetters, functionParts) match
           case Right(context) => Some(
             s"""  /** Return an independently owned native copy. */
-               |  def copy(): $className = $className.owned(
+               |  def copy: $className = $className.owned(
                |    NativeCall.requiredPointer($context, "${function.name}")(${nativeLibrary(function.name, functionParts)}.${scalaIdentifier(function.name)}(handle.pointer))
                |  )
                |""".stripMargin
@@ -275,9 +275,11 @@ object ScalaRenderer:
       val regularParameters = renderedParameters.filterNot((parameter, _) => isContext(parameter)).map(_._2)
       val contextParameters = renderedParameters.filter((parameter, _) => isContext(parameter)).map(_._2)
       val regularClause =
-        if regularParameters.nonEmpty || contextParameters.isEmpty then s"(${regularParameters.mkString(", ")})" else ""
+        if regularParameters.nonEmpty then s"(${regularParameters.mkString(", ")})"
+        else if contextParameters.isEmpty && (methodName == "apply" || methodName == "hashCode") then "()"
+        else ""
       val contextClause = Option.when(contextParameters.nonEmpty)(s"(using ${contextParameters.mkString(", ")})").getOrElse("")
-      val parameterClauses = if methodName == "toString" then "" else regularClause + contextClause
+      val parameterClauses = regularClause + contextClause
       val finalResultType = if persistent then s"CallbackRegistration[$resultType]" else resultType
       val signature = s"$methodName(${parameterTypes.mkString(",")})"
       val callbackDoc = Option.when(persistent)("The returned registration retains native callback objects while it remains reachable.").toSeq
