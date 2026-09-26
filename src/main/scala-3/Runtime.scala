@@ -26,16 +26,6 @@ object IslStat:
     case 0 => Ok
     case other => throw IllegalArgumentException(s"invalid isl_stat ABI value: $other")
 
-opaque type IslSize = Long
-
-object IslSize:
-  val Error: IslSize = -1L
-  def apply(raw: Long): IslSize = raw
-  extension (size: IslSize)
-    def raw: Long = size
-    def isError: Boolean = size == Error
-    def toLongOption: Option[Long] = Option.unless(isError)(size)
-
 enum IslErrorKind:
   case Abort, Allocation, Unknown, Internal, Invalid, Quota, Unsupported
   case MissingNativeDiagnostic
@@ -57,7 +47,7 @@ private object IslError:
       nativeLine: Option[Int],
       nativeSymbol: String
   ): String =
-    val detail = nativeMessage.getOrElse("ISL returned null without recording an error")
+    val detail = nativeMessage.getOrElse("ISL reported failure without recording an error")
     val location = nativeFile.map(file => s" at $file${nativeLine.fold("")(line => s":$line")}").getOrElse("")
     s"$nativeSymbol failed ($kind): $detail$location"
 
@@ -104,6 +94,58 @@ private[isl] object NativeCall:
     if pointer != null then Some(pointer)
     else if RuntimeLibrary.instance.isl_ctx_last_error(context) == ErrorNone then None
     else throw takeError(context, nativeSymbol)
+
+  def boolean(context: Pointer, nativeSymbol: String)(call: => Int): Boolean =
+    prepare(context)
+    decodeBoolean(call, Some(context), nativeSymbol)
+
+  def boolean(nativeSymbol: String)(call: => Int): Boolean =
+    decodeBoolean(call, None, nativeSymbol)
+
+  def status(context: Pointer, nativeSymbol: String)(call: => Int): Unit =
+    prepare(context)
+    decodeStatus(call, Some(context), nativeSymbol)
+
+  def status(nativeSymbol: String)(call: => Int): Unit =
+    decodeStatus(call, None, nativeSymbol)
+
+  def size(context: Pointer, nativeSymbol: String)(call: => Int): Int =
+    prepare(context)
+    decodeSize(call, Some(context), nativeSymbol)
+
+  def size(nativeSymbol: String)(call: => Int): Int =
+    decodeSize(call, None, nativeSymbol)
+
+  def enumValue(context: Pointer, nativeSymbol: String, errorValue: Long)(call: => Int): Int =
+    prepare(context)
+    decodeEnum(call, errorValue, Some(context), nativeSymbol)
+
+  def enumValue(nativeSymbol: String, errorValue: Long)(call: => Int): Int =
+    decodeEnum(call, errorValue, None, nativeSymbol)
+
+  private def decodeBoolean(value: Int, context: Option[Pointer], nativeSymbol: String): Boolean = value match
+    case 0 => false
+    case 1 => true
+    case -1 => fail(context, nativeSymbol)
+    case other => throw IllegalArgumentException(s"invalid isl_bool ABI value: $other")
+
+  private def decodeStatus(value: Int, context: Option[Pointer], nativeSymbol: String): Unit = value match
+    case 0 => ()
+    case -1 => fail(context, nativeSymbol)
+    case other => throw IllegalArgumentException(s"invalid isl_stat ABI value: $other")
+
+  private def decodeSize(value: Int, context: Option[Pointer], nativeSymbol: String): Int =
+    if value >= 0 then value
+    else if value == -1 then fail(context, nativeSymbol)
+    else throw IllegalArgumentException(s"invalid isl_size ABI value: $value")
+
+  private def decodeEnum(value: Int, errorValue: Long, context: Option[Pointer], nativeSymbol: String): Int =
+    if value == errorValue then fail(context, nativeSymbol) else value
+
+  private def fail(context: Option[Pointer], nativeSymbol: String): Nothing =
+    throw context.fold(
+      new IslError(IslErrorKind.MissingNativeDiagnostic, None, None, None, nativeSymbol)
+    )(errorOrMissingDiagnostic(_, nativeSymbol))
 
   private def prepare(context: Pointer): Unit =
     if context == null then throw IllegalStateException("native object has no ISL context")

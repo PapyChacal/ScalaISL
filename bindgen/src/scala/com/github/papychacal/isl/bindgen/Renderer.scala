@@ -235,7 +235,7 @@ object ScalaRenderer:
     for
       resultType <- publicResultType(function, model, callbackNames)
       parameterTypes <- sequence(visibleParameters.map(p => publicType(p.cType, model, callbackNames, isResult = false)))
-      context <- callContext(function, hasReceiver, contextGetters, functionParts)
+      context <- callContext(function, hasReceiver, model, contextGetters, functionParts)
       arguments <- sequence(function.parameters.zipWithIndex.map { (parameter, index) =>
         if hasReceiver && index == 0 then
           parameter.ownership match
@@ -259,7 +259,7 @@ object ScalaRenderer:
         Option.when(function.name.endsWith("_alloc") || function.constructor)(Ownership.Give)
       )
       converted <- renderResult(function, effectiveOwnership,
-        s"${nativeLibrary(function.name, functionParts)}.${scalaIdentifier(function.name)}(${callArguments.mkString(", ")})", context)
+        s"${nativeLibrary(function.name, functionParts)}.${scalaIdentifier(function.name)}(${callArguments.mkString(", ")})", context, model)
     yield
       val ordinaryMethodName =
         if !hasReceiver && owner.nonEmpty && isCompanionConstructor(function, owner.get) then "apply"
@@ -333,31 +333,31 @@ object ScalaRenderer:
             s"{ $bindings; $convertedResult }"
         Right(s"new native.$callbackName { def invoke(${argumentTypes.zipWithIndex.map((t, i) => s"arg${i + 1}: $t").mkString(", ")}): ${rawType(parameter.cType.callbackResult.get, Map.empty).getOrElse("Unit")} = $body }")
       case None =>
-        normalize(parameter.cType.canonical) match
-          case "isl_bool" => Right(s"$name.nativeValue")
+        publicCTypeName(parameter.cType) match
+          case "isl_bool" => Right(s"if $name then 1 else 0")
           case "isl_stat" => Right(s"$name.nativeValue")
-          case "isl_size" => Right(s"$name.raw")
+          case "isl_size" => Right(name)
           case value if value.startsWith("enum isl_") => Right(s"$name.nativeValue")
           case _ => Right(name)
 
   private def callbackArgument(cType: CType, name: String): String =
     Model.objectType(cType) match
       case Some(objectType) => wrapObject(objectType, "borrowed", name)
-      case None => normalize(cType.canonical) match
+      case None => publicCTypeName(cType) match
         case "isl_bool" => s"IslBool.fromNative($name)"
         case "isl_stat" => s"IslStat.fromNative($name)"
-        case "isl_size" => s"IslSize($name)"
+        case "isl_size" => name
         case value if value.startsWith("enum isl_") =>
-          s"${scalaTypeName(value.stripPrefix("enum "))}.fromNative($name).getOrElse(throw IllegalArgumentException(\"invalid native enum value\"))"
+          s"${scalaTypeName(value.stripPrefix("enum "))}.fromNative($name)"
         case _ => name
 
   private def callbackResult(cType: CType, invocation: String): String =
     Model.objectType(cType) match
       case Some(_) => s"$invocation.handle.pointer"
-      case None => normalize(cType.canonical) match
+      case None => publicCTypeName(cType) match
         case "isl_bool" | "isl_stat" => s"$invocation.nativeValue"
-        case "isl_size" => s"$invocation.raw"
-        case value if value.startsWith("enum isl_") => s"$invocation.map(_.nativeValue).getOrElse(-1)"
+        case "isl_size" => invocation
+        case value if value.startsWith("enum isl_") => s"$invocation.nativeValue"
         case _ => invocation
 
   private def wrapObject(objectType: String, ownership: String, pointer: String): String =
@@ -367,7 +367,8 @@ object ScalaRenderer:
       function: FunctionDecl,
       ownership: Option[Ownership],
       call: String,
-      context: Option[String]
+      context: Option[String],
+      model: IslModel
   ): Either[String, String] =
     Model.objectType(function.result) match
       case Some(objectType) =>
@@ -383,14 +384,30 @@ object ScalaRenderer:
             s"${scalaTypeName(objectType)}.$wrap(NativeCall.requiredPointer($ctx, \"${function.name}\")($call))"
         }
       case None =>
-        normalize(function.result.canonical) match
+        publicCTypeName(function.result) match
           case "void" => Right(call)
-          case "isl_bool" => Right(s"IslBool.fromNative($call)")
-          case "isl_stat" => Right(s"IslStat.fromNative($call)")
-          case "isl_size" => Right(s"IslSize($call)")
+          case "isl_bool" => Right(checkedCall("boolean", function.name, call, context))
+          case "isl_stat" => Right(checkedCall("status", function.name, call, context))
+          case "isl_size" => Right(checkedCall("size", function.name, call, context))
           case value if value.startsWith("enum isl_") =>
-            Right(s"${scalaTypeName(value.stripPrefix("enum "))}.fromNative($call)")
+            val enumName = value.stripPrefix("enum ")
+            val checked = enumErrorValue(enumName, model)
+              .map(error => checkedCall("enumValue", function.name, call, context, Some(error.toString)))
+              .getOrElse(call)
+            Right(s"${scalaTypeName(enumName)}.fromNative($checked)")
           case _ => Right(call)
+
+  private def checkedCall(
+      method: String,
+      nativeSymbol: String,
+      call: String,
+      context: Option[String],
+      extraArgument: Option[String] = None
+  ): String =
+    val arguments = (Seq(s"\"$nativeSymbol\"") ++ extraArgument).mkString(", ")
+    context match
+      case Some(ctx) => s"NativeCall.$method($ctx, $arguments)($call)"
+      case None => s"NativeCall.$method($arguments)($call)"
 
   private def publicResultType(
       function: FunctionDecl,
@@ -406,12 +423,13 @@ object ScalaRenderer:
   private def callContext(
       function: FunctionDecl,
       hasReceiver: Boolean,
+      model: IslModel,
       contextGetters: Map[String, FunctionDecl],
       functionParts: Map[String, Int]
   ): Either[String, Option[String]] =
     if function.name.startsWith("isl_ctx_alloc") ||
         (Model.objectType(function.result).contains("isl_ctx") && function.name.endsWith("_get_ctx")) then Right(None)
-    else if Model.objectType(function.result).isEmpty then Right(None)
+    else if Model.objectType(function.result).isEmpty && !checkedScalarResult(function.result, model) then Right(None)
     else if hasReceiver then
       Model.objectType(function.parameters.head.cType)
         .toRight("receiver has no object type")
@@ -423,7 +441,9 @@ object ScalaRenderer:
         case Some(parameter) =>
           val objectType = Model.objectType(parameter.cType).get
           contextExpression(objectType, s"${scalaIdentifier(parameter.name)}.handle.pointer", contextGetters, functionParts).map(Some(_))
-        case None => Left("object result has no context-bearing argument")
+        case None =>
+          if Model.objectType(function.result).nonEmpty then Left("object result has no context-bearing argument")
+          else Right(None)
 
   private def contextExpression(
       objectType: String,
@@ -436,25 +456,31 @@ object ScalaRenderer:
       .toRight(s"$objectType has no context getter")
       .map(getter => s"${nativeLibrary(getter.name, functionParts)}.${scalaIdentifier(getter.name)}($pointer)")
 
-  private def publicType(cType: CType, model: IslModel, callbackNames: Map[String, String], isResult: Boolean): Either[String, String] =
+  private def publicType(
+      cType: CType,
+      model: IslModel,
+      callbackNames: Map[String, String],
+      isResult: Boolean,
+      callbackBoundary: Boolean = false
+  ): Either[String, String] =
     Model.objectType(cType) match
       case Some(objectType) => Right(scalaTypeName(objectType))
       case None if cType.isCallback =>
         for
-          result <- publicType(cType.callbackResult.get, model, callbackNames, isResult = true)
-          parameters <- sequence(cType.callbackParameters.map(publicType(_, model, callbackNames, isResult = false)))
+          result <- publicType(cType.callbackResult.get, model, callbackNames, isResult = true, callbackBoundary = true)
+          parameters <- sequence(cType.callbackParameters.map(publicType(_, model, callbackNames, isResult = false, callbackBoundary = true)))
         yield s"(${parameters.mkString(", ")}) => $result"
       case None if cType.isPointer && cType.pointee.exists(t => normalize(t.canonical) == "char") => Right("String")
       case None if cType.isPointer => Right("Pointer")
       case None =>
-        normalize(cType.canonical) match
+        publicCTypeName(cType) match
           case "void" => Right("Unit")
-          case "isl_bool" => Right("IslBool")
-          case "isl_stat" => Right("IslStat")
-          case "isl_size" => Right("IslSize")
+          case "isl_bool" => Right(if callbackBoundary then "IslBool" else "Boolean")
+          case "isl_stat" => Right(if callbackBoundary || !isResult then "IslStat" else "Unit")
+          case "isl_size" => Right("Int")
           case value if value.startsWith("enum isl_") =>
             val enumName = scalaTypeName(value.stripPrefix("enum "))
-            Right(if isResult then s"Option[$enumName]" else enumName)
+            Right(enumName)
           case "_Bool" | "bool" => Right("Boolean")
           case "float" => Right("Float")
           case "double" | "long double" => Right("Double")
@@ -464,7 +490,7 @@ object ScalaRenderer:
 
   private def renderEnum(enumDecl: EnumDecl): String =
     val typeName = scalaTypeName(enumDecl.name)
-    val unique = enumDecl.values.distinctBy(_.name)
+    val unique = enumDecl.values.distinctBy(_.name).filterNot(isErrorEnumValue)
     val cases = unique.map { value =>
       val prefix = enumDecl.name + "_"
       val short = value.name.stripPrefix(prefix)
@@ -472,16 +498,33 @@ object ScalaRenderer:
     }.mkString("\n")
     val lookups = unique.distinctBy(_.value).map { value =>
       val prefix = enumDecl.name + "_"
-      s"    case ${value.value} => Some(${enumCaseName(value.name.stripPrefix(prefix))})"
+      s"    case ${value.value} => ${enumCaseName(value.name.stripPrefix(prefix))}"
     }.mkString("\n")
     s"""enum $typeName(val nativeValue: Int):
        |$cases
        |
        |object $typeName:
-       |  def fromNative(value: Int): Option[$typeName] = value match
+       |  private[isl] def fromNative(value: Int): $typeName = value match
        |$lookups
-       |    case _ => _root_.scala.None
+       |    case other => throw IllegalArgumentException(s"invalid $typeName ABI value: $$other")
        |""".stripMargin
+
+  private def checkedScalarResult(cType: CType, model: IslModel): Boolean =
+    publicCTypeName(cType) match
+      case "isl_bool" | "isl_stat" | "isl_size" => true
+      case value if value.startsWith("enum isl_") => enumErrorValue(value.stripPrefix("enum "), model).nonEmpty
+      case _ => false
+
+  private def enumErrorValue(enumName: String, model: IslModel): Option[Long] =
+    model.enums.find(_.name == enumName).flatMap(_.values.find(isErrorEnumValue)).map(_.value)
+
+  private def isErrorEnumValue(value: EnumValue): Boolean =
+    value.value == -1 && value.name.toLowerCase.endsWith("_error")
+
+  private def publicCTypeName(cType: CType): String =
+    val spelling = normalize(cType.spelling)
+    if Set("isl_bool", "isl_stat", "isl_size").contains(spelling) then spelling
+    else normalize(cType.canonical)
 
   private def documentation(function: FunctionDecl, extra: Seq[String] = Seq.empty): String =
     ScaladocFormatter.format(
@@ -535,7 +578,6 @@ object ScalaRenderer:
       .map(part => part.head.toUpper + part.tail).mkString match
         case "Bool" => "IslBool"
         case "Stat" => "IslStat"
-        case "Size" => "IslSize"
         case other => other
 
   private def enumCaseName(name: String): String =
@@ -555,11 +597,11 @@ object ScalaRenderer:
 
   private def integer32(value: String): Boolean =
     Set("char", "signed char", "unsigned char", "short", "short int", "unsigned short", "unsigned short int",
-      "int", "signed int", "unsigned int", "int32_t", "uint32_t", "isl_bool", "isl_stat").contains(value)
+      "int", "signed int", "unsigned int", "int32_t", "uint32_t", "isl_bool", "isl_stat", "isl_size").contains(value)
 
   private def integer64(value: String): Boolean =
     Set("long", "long int", "unsigned long", "unsigned long int", "long long", "long long int",
-      "unsigned long long", "unsigned long long int", "int64_t", "uint64_t", "size_t", "ssize_t", "isl_size").contains(value)
+      "unsigned long long", "unsigned long long int", "int64_t", "uint64_t", "size_t", "ssize_t").contains(value)
 
   private def sequence[A](values: Vector[Either[String, A]]): Either[String, Vector[A]] =
     values.foldLeft[Either[String, Vector[A]]](Right(Vector.empty)) { (acc, value) =>

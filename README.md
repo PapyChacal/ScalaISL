@@ -25,8 +25,9 @@ This project is in an **experimental state**, is **not intended for serious or p
 ### Equality and hashing
 
 ScalaISL does not currently map ISL's semantic `isl_*_is_equal` operations to
-JVM `equals`. They remain explicit `isEqual` methods returning `IslBool`, so an
-ISL comparison error is not silently collapsed into `false`.
+JVM `equals`. They remain explicit `isEqual` methods returning `Boolean`; an
+ISL comparison error throws `IslError` rather than being collapsed into
+`false`.
 
 Likewise, ISL's `isl_*_get_hash` operations are exposed as `hash`, not as JVM
 `hashCode`. ISL hashes native representations, and semantically equal values
@@ -38,9 +39,11 @@ reference equality and its corresponding identity hash code.
 
 See [`src/main/scala-3/Example.scala`](src/main/scala-3/Example.scala).
 
-The public API preserves ISL failures as values. Constructors return `Option`,
-predicates return `IslBool`, status operations return `IslStat`, and sizes use
-the opaque `IslSize` type.
+The public API reports ordinary ISL failures as `IslError`. Predicates return
+`Boolean`, status operations return `Unit`, and sizes return `Int`. The native
+`IslBool` and `IslStat` conventions remain visible at callback boundaries,
+where callbacks need to report failure back into C. Only APIs where a null
+pointer is a documented non-error result return `Option`.
 
 ## How to
 
