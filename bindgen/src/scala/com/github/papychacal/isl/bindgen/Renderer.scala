@@ -195,13 +195,21 @@ object ScalaRenderer:
       contextGetters: Map[String, FunctionDecl],
       diagnostics: mutable.ArrayBuffer[String]
   ): String =
-    val rendered = functions.flatMap { function =>
-      renderPublicMethod(function, owner, hasReceiver, model, callbackNames, functionParts, copyFunctions, contextGetters) match
+    def render(stripGetFrom: FunctionDecl => Boolean) = functions.flatMap { function =>
+      renderPublicMethod(function, owner, hasReceiver, model, callbackNames, functionParts, copyFunctions, contextGetters,
+        stripGet = stripGetFrom(function)) match
         case Right(method) => Some(method)
         case Left(reason) =>
           diagnostics += s"unsupported Scala API declaration ${function.signature}: $reason"
           None
     }
+    val initiallyRendered = render(_ => true)
+    val collidingGetters = initiallyRendered.groupBy(_._1).valuesIterator.filter(_.size > 1).flatten
+      .map(_._2).filter(isGetFunction(_, owner)).toSet
+    collidingGetters.toVector.sorted.foreach { functionName =>
+      diagnostics += s"kept get prefix for $functionName because stripping it would create a Scala signature collision"
+    }
+    val rendered = if collidingGetters.isEmpty then initiallyRendered else render(function => !collidingGetters.contains(function.name))
     // Type erasure can make distinct C signatures collide. Keep one binding and report every collision.
     rendered.groupBy(_._1).toVector.sortBy(_._1).map { (signature, choices) =>
       if choices.size > 1 then
@@ -217,7 +225,8 @@ object ScalaRenderer:
       callbackNames: Map[String, String],
       functionParts: Map[String, Int],
       copyFunctions: Map[String, FunctionDecl],
-      contextGetters: Map[String, FunctionDecl]
+      contextGetters: Map[String, FunctionDecl],
+      stripGet: Boolean
   ): Either[String, (String, String, String)] =
     if function.result.isCallback then
       return Left("returning a native callback requires an explicit lifetime policy")
@@ -252,9 +261,14 @@ object ScalaRenderer:
       converted <- renderResult(function, effectiveOwnership,
         s"${nativeLibrary(function.name, functionParts)}.${scalaIdentifier(function.name)}(${callArguments.mkString(", ")})", context)
     yield
-      val methodName =
+      val ordinaryMethodName =
         if !hasReceiver && owner.nonEmpty && isCompanionConstructor(function, owner.get) then "apply"
-        else publicMethodName(function.name, owner)
+        else publicMethodName(function.name, owner, stripGet)
+      val originalMethodName = publicMethodName(function.name, owner, stripGet = false)
+      val methodName =
+        if hasReceiver && visibleParameters.isEmpty && originalMethodName == "toStr" && resultType == "String" then "toString"
+        else if hasReceiver && visibleParameters.isEmpty && originalMethodName == "getHash" && resultType == "Int" then "hashCode"
+        else ordinaryMethodName
       val renderedParameters = visibleParameters.zip(parameterTypes).map { (parameter, tpe) =>
         parameter -> s"${scalaIdentifier(parameter.name)}: $tpe"
       }
@@ -263,17 +277,18 @@ object ScalaRenderer:
       val regularClause =
         if regularParameters.nonEmpty || contextParameters.isEmpty then s"(${regularParameters.mkString(", ")})" else ""
       val contextClause = Option.when(contextParameters.nonEmpty)(s"(using ${contextParameters.mkString(", ")})").getOrElse("")
-      val parameterClauses = regularClause + contextClause
+      val parameterClauses = if methodName == "toString" then "" else regularClause + contextClause
       val finalResultType = if persistent then s"CallbackRegistration[$resultType]" else resultType
-      val signature = s"$methodName(${parameterTypes.mkString(",")}):$finalResultType"
+      val signature = s"$methodName(${parameterTypes.mkString(",")})"
       val callbackDoc = Option.when(persistent)("The returned registration retains native callback objects while it remains reachable.").toSeq
       val docs = documentation(function, extra = callbackDoc)
+      val declaration = if methodName == "toString" || methodName == "hashCode" then "override def" else "def"
       val method =
         if persistent then
           val bindings = callbackBindings.map((_, variable, expression) => s"    val $variable = $expression").mkString("\n")
           val retained = callbackBindings.map(_._2).mkString("List(", ", ", ")")
-          s"$docs  def $methodName$parameterClauses: $finalResultType =\n$bindings\n    CallbackRegistration($converted, $retained)\n"
-        else s"$docs  def $methodName$parameterClauses: $finalResultType = $converted\n"
+          s"$docs  $declaration $methodName$parameterClauses: $finalResultType =\n$bindings\n    CallbackRegistration($converted, $retained)\n"
+        else s"$docs  $declaration $methodName$parameterClauses: $finalResultType = $converted\n"
       (signature, function.name, method)
 
   private def isContext(parameter: Parameter): Boolean =
@@ -499,9 +514,17 @@ object ScalaRenderer:
       "isl_ast_node_if_get_else_node"
     )
 
-  private def publicMethodName(cName: String, receiver: Option[String]): String =
+  private def publicMethodName(cName: String, receiver: Option[String], stripGet: Boolean): String =
     val prefix = receiver.map(_ + "_").getOrElse("isl_")
-    scalaIdentifier(lowerCamel(cName.stripPrefix(prefix)))
+    lowerCamel(cName.stripPrefix(prefix)) match
+      case name if stripGet && name.startsWith("get") && name.drop(3).headOption.exists(_.isUpper) =>
+        scalaIdentifier(name.drop(3).updated(0, name.charAt(3).toLower))
+      case name => scalaIdentifier(name)
+
+  private def isGetFunction(functionName: String, receiver: Option[String]): Boolean =
+    val prefix = receiver.map(_ + "_").getOrElse("isl_")
+    val name = lowerCamel(functionName.stripPrefix(prefix))
+    name.startsWith("get") && name.drop(3).headOption.exists(_.isUpper)
 
   private def isCompanionConstructor(function: FunctionDecl, owner: String): Boolean =
     function.constructor || function.name == s"${owner}_alloc" || function.name == s"${owner}_read_from_str"
