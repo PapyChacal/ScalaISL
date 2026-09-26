@@ -50,6 +50,10 @@ object `package` extends ScalaModule with SonatypeCentralPublishModule {
   
   override def scalaVersion = "3.9.0"
 
+  override def scalaDocOptions = Task {
+    super.scalaDocOptions() ++ Seq("-snippet-compiler:compile")
+  }
+
   override def mvnDeps = Seq(
     mvn"com.github.jnr:jnr-ffi:2.3.1"
   )

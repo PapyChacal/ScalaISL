@@ -10,7 +10,7 @@ This project is in an **experimental state**, is **not intended for serious or p
 
 - Scala types for core ISL constructs: `isl_set`, `isl_map`, etc.
 - Simple method syntax to call most functions.
-- Explicit, non-throwing mappings for `isl_bool`, `isl_stat`, `isl_size`, and nullable object results.
+- Scala-shaped mappings for `isl_bool`, `isl_stat`, `isl_size`, and nullable object results, with `IslError` for failures.
 - Ownership-aware wrappers with best-effort `Cleaner` release.
 - Generated Scaladoc recovered from ISL headers and implementation files.
 - A Scala 3/libclang binding generator and a [`jnr-ffi`](https://github.com/jnr/jnr-ffi) JVM runtime.
@@ -78,6 +78,10 @@ installation.
 ```bash
 ./mill docJar
 ```
+
+The Scaladoc site combines the user guides in [`docs/_docs`](docs/_docs) with
+the generated API reference. Its Scala examples are compiled during the build,
+so documentation changes fail when a snippet no longer matches the public API.
 
 Generated Scala sources live only in Mill task output. They are regenerated
 from the downloaded ISL sources and are not committed.
