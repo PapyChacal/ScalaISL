@@ -4,28 +4,33 @@ import java.lang.ref.Cleaner
 import jnr.ffi.Pointer
 import com.github.papychacal.isl.unsafe.RuntimeLibrary
 
+/** Native `isl_bool`, retained for callbacks that need to report failure to C. */
 enum IslBool(val nativeValue: Int):
   case Error extends IslBool(-1)
   case False extends IslBool(0)
   case True extends IslBool(1)
 
 object IslBool:
+  /** Decode the exact three-value C representation. */
   def fromNative(value: Int): IslBool = value match
     case -1 => Error
     case 0 => False
     case 1 => True
     case other => throw IllegalArgumentException(s"invalid isl_bool ABI value: $other")
 
+/** Native `isl_stat`, retained for callbacks that need to report failure to C. */
 enum IslStat(val nativeValue: Int):
   case Error extends IslStat(-1)
   case Ok extends IslStat(0)
 
 object IslStat:
+  /** Decode the exact two-value C representation. */
   def fromNative(value: Int): IslStat = value match
     case -1 => Error
     case 0 => Ok
     case other => throw IllegalArgumentException(s"invalid isl_stat ABI value: $other")
 
+/** ISL's context error categories, plus the case where no diagnostic was recorded. */
 enum IslErrorKind:
   case Abort, Allocation, Unknown, Internal, Invalid, Quota, Unsupported
   case MissingNativeDiagnostic
@@ -51,6 +56,7 @@ private object IslError:
     val location = nativeFile.map(file => s" at $file${nativeLine.fold("")(line => s":$line")}").getOrElse("")
     s"$nativeSymbol failed ($kind): $detail$location"
 
+/** Converts native failure conventions into the public Scala API. */
 private[isl] object NativeCall:
   private val ErrorNone = 0
   private val OnErrorContinue = 1
@@ -148,6 +154,7 @@ private[isl] object NativeCall:
     )(errorOrMissingDiagnostic(_, nativeSymbol))
 
   private def prepare(context: Pointer): Unit =
+    // A fresh error state lets a null or sentinel result be classified reliably.
     if context == null then throw IllegalStateException("native object has no ISL context")
     RuntimeLibrary.instance.isl_ctx_reset_error(context)
 
@@ -181,18 +188,22 @@ private[isl] object NativeCall:
     case 7 => IslErrorKind.Unsupported
     case _ => IslErrorKind.MissingNativeDiagnostic
 
+/** Keeps a native pointer reachable for at least as long as its Scala wrapper. */
 private[isl] final class NativeHandle private (val pointer: Pointer)
 
 private[isl] object NativeHandle:
   private val cleaner = Cleaner.create()
 
+  /** Arrange best-effort release once the wrapper becomes unreachable. */
   def owned(pointer: Pointer, release: Pointer => Unit): NativeHandle =
     val handle = NativeHandle(pointer)
     cleaner.register(handle, () => release(pointer))
     handle
 
+  /** Keep the pointer without taking responsibility for releasing it. */
   def borrowed(pointer: Pointer): NativeHandle = NativeHandle(pointer)
 
+/** Result of installing a persistent callback; keep it reachable while the callback is active. */
 final class CallbackRegistration[+A] private[isl] (
     val value: A,
     private val retained: List[AnyRef]
