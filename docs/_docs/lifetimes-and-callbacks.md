@@ -4,15 +4,15 @@ title: Lifetimes and callbacks
 
 # Lifetimes and callbacks
 
-ScalaISL keeps native lifetime mechanics out of ordinary application code.
-There is no `close` protocol to thread through every expression.
+ScalaISL manages value lifetimes automatically. There is no `close` protocol
+to thread through every expression.
 
 ## Values are cleaned up automatically
 
-Owned native values register a JVM cleaner. When a wrapper is no longer
-reachable, its native release operation becomes eligible to run. Cleanup is
-best-effort rather than prompt, so applications should still avoid retaining
-large graphs unnecessarily.
+Values register a JVM cleaner. When a wrapper is no longer reachable, its
+resources become eligible for release. Cleanup is best-effort rather than
+prompt, so applications should still avoid retaining large graphs
+unnecessarily.
 
 ```scala
 import com.github.papychacal.isl.*
@@ -25,14 +25,13 @@ given Ctx = Ctx()
 val domain: Set = makeDomain
 ```
 
-Borrowed values, such as objects supplied temporarily to a callback, do not
-register their own cleanup action. This distinction is automatic in the public
-API.
+Values supplied to a callback are valid for the duration of that callback and
+need no manual cleanup.
 
-## Consuming operations remain value-like
+## Transformations remain value-like
 
-When ISL would consume an argument, ScalaISL passes a native copy. Chaining is
-convenient, while retaining an earlier value remains safe.
+Transformations preserve their inputs. Chaining is convenient, while retaining
+an earlier value remains safe.
 
 ```scala
 import com.github.papychacal.isl.*
@@ -48,9 +47,9 @@ val baseStillWorks: Boolean = base.isBounded
 
 ## Callbacks used only during a call need no handle
 
-Traversal callbacks remain reachable for the duration of the native call.
-They return `IslStat` or `IslBool` when ISL expects the callback itself to
-signal success, failure, or a Boolean decision.
+Traversal callbacks remain reachable for the duration of the operation. They
+return `IslStat` or `IslBool` when the callback itself needs to signal success,
+failure, or a Boolean decision.
 
 ```scala
 import com.github.papychacal.isl.*
@@ -69,10 +68,9 @@ set.foreachPoint(
 
 ## Persistent callbacks return a registration
 
-When ISL stores a callback beyond the installing call, ScalaISL returns a
-`CallbackRegistration`. Keep the registration reachable for as long as the
-configured value may invoke that callback. The configured ISL value is in
-`registration.value`.
+Long-lived callbacks return a `CallbackRegistration`. Keep the registration
+reachable for as long as the configured value may invoke that callback. The
+configured value is in `registration.value`.
 
 ```scala
 import com.github.papychacal.isl.*

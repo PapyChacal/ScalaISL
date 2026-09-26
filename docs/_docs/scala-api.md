@@ -4,10 +4,10 @@ title: Scala API conventions
 
 # Scala API conventions
 
-The public API follows a few predictable rules. The aim is to let Scala code
-read naturally without hiding the underlying ISL operation.
+The public API follows a few predictable rules so that unfamiliar types and
+operations are still easy to discover and read.
 
-## One contextual ISL context
+## Contexts are contextual parameters
 
 Operations that create values need a `Ctx`. Declare it once as a contextual
 value; constructors then receive it through a Scala 3 `using` parameter.
@@ -34,9 +34,8 @@ def nonNegative(using Ctx): Set =
 
 ## Constructors and methods
 
-C constructors become companion methods, with the most direct constructor
-usually named `apply`. C functions whose first argument is an ISL object become
-methods on that object.
+Construction lives in companion objects, with the most direct constructor
+usually named `apply`. Operations on a value are methods on that value.
 
 ```scala
 import com.github.papychacal.isl.*
@@ -51,8 +50,8 @@ val combined: Set = left.union(right)
 val simplified: Set = combined.coalesce
 ```
 
-Overloads remain overloads, so the Scala type system selects the appropriate
-native operation from the argument types.
+Related construction forms are overloads, so the Scala type system selects the
+right one from the argument types.
 
 ```scala
 import com.github.papychacal.isl.*
@@ -65,8 +64,8 @@ val allocated: Id = Id("identifier", null)
 
 ## Scala-shaped names
 
-An unambiguous C `get_*` prefix is omitted. Parameterless queries omit empty
-parentheses, and `to_str` overrides `toString`.
+Query names omit an unnecessary `get` prefix. Parameterless queries omit empty
+parentheses, and text conversion uses `toString`.
 
 ```scala
 import com.github.papychacal.isl.*
@@ -79,8 +78,8 @@ val bounded: Boolean = set.isBounded
 val rendered: String = set.toString
 ```
 
-If removing `get` would create a signature collision, the generated method
-keeps it. This makes collisions visible instead of silently dropping an API.
+In the uncommon case where the shorter name is already occupied, the method
+keeps its `get` prefix.
 
 ```scala
 import com.github.papychacal.isl.*
@@ -91,10 +90,9 @@ def copiedChild(node: ScheduleNode): ScheduleNode =
 
 ## Transformations preserve their inputs
 
-ISL often marks an argument as consumed. ScalaISL copies such arguments before
-the call, presenting a value-style API in which the original wrapper remains
-usable. Methods named `set...` therefore return an updated value rather than
-mutating through Scala assignment syntax.
+Transformations return an updated value while leaving their inputs usable.
+Methods named `set...` therefore return a value rather than mutating through
+Scala assignment syntax.
 
 ```scala
 import com.github.papychacal.isl.*
@@ -107,11 +105,10 @@ val originalIsStillUsable: Boolean = original.isBounded
 val namedIsStillUsable: Boolean = named.isBounded
 ```
 
-## C enums become Scala enums
+## Enums are Scala enums
 
-Enum arguments and ordinary enum results use Scala enum values. Error sentinel
-members are not exposed as domain values; a native error is handled as an
-`IslError` instead.
+Enum arguments and ordinary enum results use Scala enum values. Failures are
+reported as `IslError`, rather than appearing as extra enum values.
 
 ```scala
 import com.github.papychacal.isl.*

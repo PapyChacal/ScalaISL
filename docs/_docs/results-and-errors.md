@@ -4,14 +4,13 @@ title: Results and errors
 
 # Results and errors
 
-ISL uses several C result conventions. ScalaISL translates each one according
-to the information it carries, leaving ordinary call sites free of sentinel
-checks.
+ScalaISL uses familiar Scala result types for ordinary calls and reports
+failures consistently as `IslError`.
 
 ## Predicates return Boolean
 
-An `isl_bool` result is `true` or `false` when the call succeeds. Its native
-error sentinel throws `IslError`; it is never mistaken for `false`.
+Predicates return `true` or `false`. A failed predicate throws `IslError`; it is
+never mistaken for `false`.
 
 ```scala
 import com.github.papychacal.isl.*
@@ -25,8 +24,7 @@ val empty: Boolean = set.isEmpty
 
 ## Status operations return Unit
 
-An `isl_stat` result carries no information beyond success or failure. A
-successful call therefore returns `Unit`; failure throws.
+An operation that only reports completion returns `Unit`; failure throws.
 
 ```scala
 import com.github.papychacal.isl.*
@@ -40,13 +38,13 @@ val completed: Unit = set.foreachPoint(
 )
 ```
 
-The callback returns `IslStat` because it is reporting a status back to C. The
-outer Scala operation still returns `Unit`.
+The callback returns `IslStat` so it can choose between `Ok` and `Error`. The
+outer operation still returns `Unit`.
 
 ## Sizes are ordinary integers
 
-An `isl_size` success value is exposed as `Int`. The `-1` error sentinel throws
-before it reaches user code.
+Sizes are exposed as `Int`. A failure throws before an invalid size can reach
+user code.
 
 ```scala
 import com.github.papychacal.isl.*
@@ -60,9 +58,8 @@ val pieces: Int = set.nBasicSet
 
 ## Option means documented absence
 
-`Option` is reserved for operations where a null pointer is a valid answer,
-not a general representation of failure. For example, an AST node may simply
-have no annotation.
+`Option` represents a documented optional answer, not a general failure. For
+example, an AST node may simply have no annotation.
 
 ```scala
 import com.github.papychacal.isl.*
@@ -73,11 +70,11 @@ val node = AstNode(AstExpr.fromVal(Val(1)))
 val annotation: Option[Id] = node.annotation
 ```
 
-## Failures carry ISL diagnostics
+## Failures carry useful diagnostics
 
-`IslError` reports the error category, message, native source location when
-available, and the symbol that failed. Catch it where recovery is useful; let
-it propagate otherwise.
+`IslError` reports the error category, message, source location when available,
+and the operation that failed. Catch it where recovery is useful; let it
+propagate otherwise.
 
 ```scala
 import com.github.papychacal.isl.*
@@ -92,11 +89,10 @@ val category: Option[IslErrorKind] = parsed.left.toOption.map(_.kind)
 val message: Option[String] = parsed.left.toOption.flatMap(_.nativeMessage)
 ```
 
-## Callback results keep the C convention
+## Callbacks can report failure
 
-Callbacks are the deliberate boundary exception. A callback returning
-`IslBool` or `IslStat` may explicitly report `Error` to the surrounding native
-operation.
+Callbacks returning `IslBool` or `IslStat` can explicitly report `Error` to the
+operation invoking them.
 
 ```scala
 import com.github.papychacal.isl.*

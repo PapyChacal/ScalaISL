@@ -1,9 +1,9 @@
 # ScalaISL
 
 ScalaISL is an experimental Scala 3 interface to the Integer Set Library.
-It keeps ISL's expressive model while making routine use feel like ordinary
-Scala: constructors live in companions, operations are methods, contexts are
-contextual parameters, and native failures become clear exceptions.
+Its public API is designed to read like ordinary Scala: constructors live in
+companions, operations are methods, contexts are contextual parameters, and
+failures become clear exceptions.
 
 ```scala
 import com.github.papychacal.isl.*
