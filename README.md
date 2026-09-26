@@ -22,6 +22,18 @@ This project is in an **experimental state**, is **not intended for serious or p
   a native copy operation.
 - Distribution beyond linux-x86 has not been validated.
 
+### Equality and hashing
+
+ScalaISL does not currently map ISL's semantic `isl_*_is_equal` operations to
+JVM `equals`. They remain explicit `isEqual` methods returning `IslBool`, so an
+ISL comparison error is not silently collapsed into `false`.
+
+Likewise, ISL's `isl_*_get_hash` operations are exposed as `hash`, not as JVM
+`hashCode`. ISL hashes native representations, and semantically equal values
+can have different representations and different native hashes. Until an
+equality and hashing policy is chosen together, wrappers therefore retain JVM
+reference equality and its corresponding identity hash code.
+
 ## Quick Example
 
 See [`src/main/scala-3/Example.scala`](src/main/scala-3/Example.scala).

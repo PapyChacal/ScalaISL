@@ -267,7 +267,6 @@ object ScalaRenderer:
       val originalMethodName = publicMethodName(function.name, owner, stripGet = false)
       val methodName =
         if hasReceiver && visibleParameters.isEmpty && originalMethodName == "toStr" && resultType == "String" then "toString"
-        else if hasReceiver && visibleParameters.isEmpty && originalMethodName == "getHash" && resultType == "Int" then "hashCode"
         else ordinaryMethodName
       val renderedParameters = visibleParameters.zip(parameterTypes).map { (parameter, tpe) =>
         parameter -> s"${scalaIdentifier(parameter.name)}: $tpe"
@@ -276,7 +275,7 @@ object ScalaRenderer:
       val contextParameters = renderedParameters.filter((parameter, _) => isContext(parameter)).map(_._2)
       val regularClause =
         if regularParameters.nonEmpty then s"(${regularParameters.mkString(", ")})"
-        else if contextParameters.isEmpty && (methodName == "apply" || methodName == "hashCode") then "()"
+        else if contextParameters.isEmpty && methodName == "apply" then "()"
         else ""
       val contextClause = Option.when(contextParameters.nonEmpty)(s"(using ${contextParameters.mkString(", ")})").getOrElse("")
       val parameterClauses = regularClause + contextClause
@@ -284,7 +283,7 @@ object ScalaRenderer:
       val signature = s"$methodName(${parameterTypes.mkString(",")})"
       val callbackDoc = Option.when(persistent)("The returned registration retains native callback objects while it remains reachable.").toSeq
       val docs = documentation(function, extra = callbackDoc)
-      val declaration = if methodName == "toString" || methodName == "hashCode" then "override def" else "def"
+      val declaration = if methodName == "toString" then "override def" else "def"
       val method =
         if persistent then
           val bindings = callbackBindings.map((_, variable, expression) => s"    val $variable = $expression").mkString("\n")
