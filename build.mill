@@ -1,4 +1,4 @@
-//| mill-version: 1.1.8-native
+//| mill-version: 1.4.1-native
 
 import mill._, scalalib._
 import mill.util.VcsVersion
@@ -55,7 +55,7 @@ object `package` extends ScalaModule with SonatypeCentralPublishModule {
   }
 
   override def mvnDeps = Seq(
-    mvn"com.github.jnr:jnr-ffi:2.3.1"
+    mvn"com.github.jnr:jnr-ffi:2.3.7"
   )
 
   val islVersion = "0.28"
