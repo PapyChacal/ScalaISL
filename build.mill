@@ -88,11 +88,13 @@ object `package` extends ScalaModule with IslPublishModule {
   def compileISL = Task {
     val configure_path = islSources().path / "configure"
     // Position-independent static objects can be linked into PIE executables (Scala Native).
-    if(os.proc(configure_path, "--prefix", Task.dest / "install", "--with-int=imath-32", "--with-pic")
+    if(os.proc(configure_path, "--prefix", Task.dest / "install", "--with-int=imath-32", "--with-pic", "--enable-portable-binary")
       .call(cwd = Task.dest, propagateEnv = true, stdout = os.Inherit, stderr = os.Inherit).exitCode != 0) {
       throw new Exception("Failed to configure ISL")
     }
-    if(os.proc("make", s"-j$numThreads", "install").call(cwd = Task.dest, propagateEnv = true, stdout = os.Inherit, stderr = os.Inherit).exitCode != 0) {
+    // ISL's configure appends flags tuned to the build machine (-march=<host>, -ffast-math)
+    // even when CFLAGS is set; overriding CFLAGS for make keeps the bundled library portable.
+    if(os.proc("make", s"-j$numThreads", "CFLAGS=-O2", "install").call(cwd = Task.dest, propagateEnv = true, stdout = os.Inherit, stderr = os.Inherit).exitCode != 0) {
       throw new Exception("Failed to build ISL")
     }
 
