@@ -15,7 +15,7 @@ jobs:
       runs-on: ubuntu-latest
       steps:
         - name: Checkout
-          uses: actions/checkout@v4
+          uses: actions/checkout@v7
 
         - name: Dependencies
           run: sudo apt install -y autoconf automake curl libtool llvm libclang-dev
