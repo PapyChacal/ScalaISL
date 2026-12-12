@@ -1,6 +1,7 @@
 package com.github.papychacal.isl
 
 import java.lang.ref.Cleaner
+import java.util.concurrent.ConcurrentLinkedQueue
 import jnr.ffi.Pointer
 import com.github.papychacal.isl.unsafe.RuntimeLibrary
 
@@ -156,6 +157,7 @@ private[isl] object NativeCall:
   private def prepare(context: Pointer): Unit =
     // A fresh error state lets a null or sentinel result be classified reliably.
     if context == null then throw IllegalStateException("native object has no ISL context")
+    NativeHandle.releaseUnreachable()
     RuntimeLibrary.instance.isl_ctx_reset_error(context)
 
   private def errorOrMissingDiagnostic(context: Pointer, nativeSymbol: String): IslError =
@@ -194,11 +196,30 @@ private[isl] final class NativeHandle private (val pointer: Pointer)
 private[isl] object NativeHandle:
   private val cleaner = Cleaner.create()
 
+  /**
+   * Releases of unreachable wrappers, run later by a thread using ISL.
+   *
+   * ISL objects may only be touched by the thread using their context: frees change
+   * shared reference counts and the context's identifier table. The cleaner thread
+   * therefore only queues releases, and ScalaISL is used from one thread at a time.
+   */
+  private val unreachable = ConcurrentLinkedQueue[Runnable]()
+
   /** Arrange best-effort release once the wrapper becomes unreachable. */
   def owned(pointer: Pointer, release: Pointer => Unit): NativeHandle =
     val handle = NativeHandle(pointer)
-    cleaner.register(handle, () => release(pointer))
+    cleaner.register(handle, () => unreachable.add(() => release(pointer)))
     handle
+
+  /** Run queued releases on the calling thread, which must be the one using ISL. */
+  def releaseUnreachable(): Unit =
+    var next = unreachable.poll()
+    while next != null do
+      next.run()
+      next = unreachable.poll()
+
+  /** Number of queued releases; for tests. */
+  def pendingReleases: Int = unreachable.size
 
   /** Keep the pointer without taking responsibility for releasing it. */
   def borrowed(pointer: Pointer): NativeHandle = NativeHandle(pointer)

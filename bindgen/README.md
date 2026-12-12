@@ -46,7 +46,9 @@ native objects or eventually frees an object that ISL still owns.
 The public wrapper classes therefore share a small internal `NativeHandle`:
 
 - an **owned** handle registers the corresponding `isl_*_free` function with a
-  JVM `Cleaner`;
+  JVM `Cleaner`. The cleaner thread only queues the call; the next ScalaISL call
+  runs it, because ISL objects may only be touched by the thread using their
+  context;
 - a **borrowed** handle does not register any cleanup action;
 - contexts (`isl_ctx`) are never released: ISL frees a context only after every
   object referencing it, and cleaner actions run in no particular order;

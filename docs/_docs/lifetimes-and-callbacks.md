@@ -10,9 +10,13 @@ to thread through every expression.
 ## Values are cleaned up automatically
 
 Values register a JVM cleaner. When a wrapper is no longer reachable, its
-resources become eligible for release. Cleanup is best-effort rather than
-prompt, so applications should still avoid retaining large graphs
-unnecessarily.
+resources become eligible for release; the next ScalaISL call releases them on
+the calling thread. Cleanup is best-effort rather than prompt, so applications
+should still avoid retaining large graphs unnecessarily.
+
+Use ScalaISL from one thread at a time. Pending releases from every context
+run during whichever call comes next, so two threads using ScalaISL at the
+same time, even with separate contexts, race.
 
 ```scala
 import com.github.papychacal.isl.*

@@ -32,6 +32,33 @@ class LifetimeSuite extends IslSuite:
     assert(set.union(set).isEqual(set))
   }
 
+  /** Collect garbage until the cleaner has queued at least `count` releases. */
+  private def awaitQueued(count: Int): Unit =
+    var attempts = 0
+    while NativeHandle.pendingReleases < count && attempts < 100 do
+      collectGarbage()
+      attempts += 1
+    assert(NativeHandle.pendingReleases >= count, s"only ${NativeHandle.pendingReleases} releases queued")
+
+  islTest("releases run on the thread calling ISL, not the cleaner thread") {
+    val releasedOn = java.util.concurrent.ConcurrentLinkedQueue[Thread]()
+    def drop(): Unit =
+      NativeHandle.owned(null, _ => releasedOn.add(Thread.currentThread))
+      ()
+    drop()
+    awaitQueued(1)
+    assert(releasedOn.isEmpty, "release ran before any ISL call")
+    Set("{ [i] : 0 <= i < 2 }").isEmpty
+    assertEquals(releasedOn.peek(), Thread.currentThread)
+  }
+
+  islTest("an ISL call empties the release queue") {
+    for i <- 0 until 200 do Set(s"{ [j] : 0 <= j < $i }")
+    awaitQueued(200)
+    Set("{ [i] : 0 <= i < 2 }").isEmpty
+    assertEquals(NativeHandle.pendingReleases, 0)
+  }
+
   islTest("persistent callbacks are reachable through their registration") {
     val registration = AstBuild.apply.setBeforeEachMark((_, _, _) => IslStat.Ok, null)
     collectGarbage()
