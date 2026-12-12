@@ -5,9 +5,10 @@ The generator has three deliberately separate pieces:
 1. `ClangExtractor` reads `isl/all.h` through libclang, including comments,
    callback types, source locations, and ISL ownership annotations.
 2. `IslModel` is the semantic Scala representation used by later stages.
-3. `ScalaRenderer` emits header-dependent low-level JNR declarations and the
-   public Scala API. Fixed runtime support, result conventions, and native
-   library loading live in committed sources. `ScaladocFormatter` only formats
+3. `ScalaRenderer` emits the public Scala API once, a raw layer per platform,
+   and GraalVM Native Image metadata. Fixed runtime support, result
+   conventions, and native library loading live in committed sources: `src`
+   (shared), `src-jvm`, and `src-native`. `ScaladocFormatter` only formats
    ordinary comments embedded in generated definitions; Mill remains
    responsible for Scaladoc.
 
@@ -22,10 +23,41 @@ unsupported. Public-layer omissions and ambiguous source-comment matches are
 also explicit. The report is a diagnostic build artifact, not a checked-in
 drift file.
 
-JavaCPP/libclang is a build-only dependency. Published runtime code depends
-only on JNR-FFI. The generator currently runs interpreted (`-Xint`) because the
+JavaCPP/libclang is a build-only dependency. Published runtime code has no
+dependency beyond the Scala library. The generator currently runs interpreted (`-Xint`) because the
 LLVM 21 JavaCPP bindings have shown JIT-dependent native-memory corruption on
 JDK 25 while repeatedly traversing large ISL translation units.
+
+## Generated files
+
+| File | Contents |
+|---|---|
+| `shared/api.scala` | Public API, compiled on every platform |
+| `jvm/unsafe.scala` | FFM downcalls, each linked on first use; upcall trampolines |
+| `native/unsafe.scala` | Scala Native `@extern` objects, string-converting wrappers, `CFuncPtr` trampolines |
+| `jvm-resources/META-INF/native-image/.../reachability-metadata.json` | Every downcall and upcall signature, trampoline reflection, bundled library resource |
+
+Both raw layers expose the same Scala signatures. Their types are `Ptr` (a
+`MemorySegment` on the JVM, a `Ptr[Byte]` on Scala Native), `String` for C
+strings, and Scala primitives. The public API is therefore platform-independent.
+A `__isl_give char *` result is freed after decoding.
+
+## Callbacks
+
+Native code calls one fixed trampoline per callback signature (`Trampolines`).
+Each ISL callback parameter is followed by a `void *user` parameter, which the
+callback receives last. The Scala API hides that parameter. `Callbacks` stores
+the Scala closure under an integer key and passes the key as the user pointer;
+the trampoline looks the closure up. Two constraints make this the only
+portable choice:
+
+- a Scala Native `CFuncPtr` cannot capture state;
+- GraalVM Native Image must know each upcall target at build time.
+
+A callback that throws must not unwind through C frames. The trampoline records
+the exception, returns ISL's error value (`-1` or `NULL`), and the enclosing
+ScalaISL call rethrows the exception. A callback parameter without a following
+`void *user` is reported as unsupported.
 
 ## Inventory baseline
 
@@ -38,7 +70,7 @@ been removed.
 
 ## Owned and borrowed wrappers
 
-JNR's `Pointer` does not encode ISL's ownership contract. ISL does: a
+A raw pointer does not encode ISL's ownership contract. ISL does: a
 `__isl_give` result transfers a reference to the caller, while a `__isl_keep`
 result is only a view owned elsewhere. Treating both the same either leaks
 native objects or eventually frees an object that ISL still owns.
@@ -46,7 +78,7 @@ native objects or eventually frees an object that ISL still owns.
 The public wrapper classes therefore share a small internal `NativeHandle`:
 
 - an **owned** handle registers the corresponding `isl_*_free` function with a
-  JVM `Cleaner`. The cleaner thread only queues the call; the next ScalaISL call
+  `java.lang.ref.Cleaner` (available on the JVM and Scala Native). The cleaner thread only queues the call; the next ScalaISL call
   runs it, because ISL objects may only be touched by the thread using their
   context;
 - a **borrowed** handle does not register any cleanup action;
@@ -58,7 +90,7 @@ The public wrapper classes therefore share a small internal `NativeHandle`:
 This distinction is intentionally internal—users see the same Scala wrapper
 type. The public API deliberately does not implement `AutoCloseable` or promise
 deterministic native-resource release. Cleaner execution depends on garbage
-collection, can be delayed indefinitely, and is not guaranteed at JVM exit.
+collection, can be delayed indefinitely, and is not guaranteed at exit.
 This policy is intended for the project's short-lived, experimental workloads.
 It is not a static borrow checker: a borrowed result must still not outlive the
 native object from which it was obtained.

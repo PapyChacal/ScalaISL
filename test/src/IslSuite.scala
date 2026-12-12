@@ -13,12 +13,10 @@ abstract class IslSuite extends FunSuite:
   /** Visit every point of `set` and return the projection computed by `f`. */
   def points[A](set: Set)(f: Point => A): List[A] =
     val visited = List.newBuilder[A]
-    set.foreachPoint(
-      (point, _) =>
-        visited += f(point)
-        IslStat.Ok,
-      null
-    )
+    set.foreachPoint { point =>
+      visited += f(point)
+      IslStat.Ok
+    }
     visited.result()
 
   def coordinate(point: Point, position: Int): Long =

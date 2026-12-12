@@ -46,9 +46,13 @@ class LifetimeSuite extends IslSuite:
       NativeHandle.owned(null, _ => releasedOn.add(Thread.currentThread))
       ()
     drop()
-    awaitQueued(1)
-    assert(releasedOn.isEmpty, "release ran before any ISL call")
-    Set("{ [i] : 0 <= i < 2 }").isEmpty
+    // Scala Native scans stacks conservatively, so this handle may survive a few collections.
+    var attempts = 0
+    while releasedOn.isEmpty && attempts < 100 do
+      collectGarbage()
+      assert(releasedOn.isEmpty, "release ran outside an ISL call")
+      Set("{ [i] : 0 <= i < 2 }").isEmpty
+      attempts += 1
     assertEquals(releasedOn.peek(), Thread.currentThread)
   }
 
@@ -60,7 +64,7 @@ class LifetimeSuite extends IslSuite:
   }
 
   islTest("persistent callbacks are reachable through their registration") {
-    val registration = AstBuild.apply.setBeforeEachMark((_, _, _) => IslStat.Ok, null)
+    val registration = AstBuild.apply.setBeforeEachMark((_, _) => IslStat.Ok)
     collectGarbage()
     assert(registration.value != null)
   }

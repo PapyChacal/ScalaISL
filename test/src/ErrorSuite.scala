@@ -19,16 +19,28 @@ class ErrorSuite extends IslSuite:
   islTest("a callback returning Error stops traversal and throws") {
     var visited = 0
     val error = intercept[IslError](
-      Set("{ [i] : 0 <= i < 10 }").foreachPoint(
-        (_, _) =>
-          visited += 1
-          IslStat.Error,
-        null
-      )
+      Set("{ [i] : 0 <= i < 10 }").foreachPoint { _ =>
+        visited += 1
+        IslStat.Error
+      }
     )
     assertEquals(visited, 1)
     assertEquals(error.nativeSymbol, "isl_set_foreach_point")
     assertEquals(error.kind, IslErrorKind.MissingNativeDiagnostic)
+  }
+
+  islTest("an exception thrown by a callback stops traversal and reaches the caller") {
+    val failure = RuntimeException("stop")
+    var visited = 0
+    val thrown = intercept[RuntimeException](
+      Set("{ [i] : 0 <= i < 10 }").foreachPoint { _ =>
+        visited += 1
+        throw failure
+      }
+    )
+    assert(thrown eq failure, thrown)
+    assertEquals(visited, 1)
+    assertEquals(Set("{ [i] : 0 <= i < 3 }").countVal.numSi, 3L)
   }
 
   islTest("absent optional results are None, not errors") {
