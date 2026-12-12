@@ -87,8 +87,7 @@ object `package` extends ScalaModule with IslPublishModule {
 
   def compileISL = Task {
     val configure_path = islSources().path / "configure"
-    // Position-independent static objects can be linked into PIE executables (Scala Native).
-    if(os.proc(configure_path, "--prefix", Task.dest / "install", "--with-int=imath-32", "--with-pic", "--enable-portable-binary")
+    if(os.proc(configure_path, "--prefix", Task.dest / "install", "--with-int=imath-32", "--enable-portable-binary")
       .call(cwd = Task.dest, propagateEnv = true, stdout = os.Inherit, stderr = os.Inherit).exitCode != 0) {
       throw new Exception("Failed to configure ISL")
     }
@@ -114,9 +113,55 @@ object `package` extends ScalaModule with IslPublishModule {
     Seq(PathRef(Task.dest))
   }
 
-  /** A directory holding only the static ISL library, so that `-lisl` links it statically. */
-  def staticLibrary = Task {
-    os.copy(compileISL().path / "install" / "lib" / "libisl.a", Task.dest / "libisl.a")
+  /**
+   * ISL's sources laid out for Scala Native, as a resource directory.
+   *
+   * Scala Native compiles every C file under `scala-native/` in a jar when the
+   * application is linked, so consumers need no ISL installation. The library's
+   * compilation units are the ones ISL's Makefile lists for the configured
+   * integer backend. ISL also has C files meant only to be `#include`d; since
+   * Scala Native would compile those on their own too, their copies are wrapped
+   * so that they are empty unless included. The configure-generated headers hold
+   * only checks common to POSIX systems with clang.
+   */
+  def islNativeSources = Task {
+    val source = islSources().path
+    val build = compileISL().path
+    val root = Task.dest / "scala-native"
+    val isl = root / "isl"
+
+    val units = os.proc("make", "-s", "-f", "Makefile", "-f", "-", "print-sources")
+      .call(cwd = build, stdin = "print-sources:\n\t@echo $(libisl_la_SOURCES)\n")
+      .out.text().split("\\s+").filter(_.endsWith(".c")).toSet
+    if (units.size < 50) throw new Exception(s"Unexpected ISL source list: $units")
+
+    def isC(path: os.Path) = os.isFile(path) && (path.ext == "c" || path.ext == "h")
+    val files = os.list(source).filter(isC) ++
+      Seq("include", "imath", "imath_wrap").flatMap(dir => os.walk(source / dir)).filter(isC)
+    for (file <- files) {
+      val relative = file.relativeTo(source).toString
+      val target = isl / os.SubPath(relative)
+      if (file.ext == "c" && !units.contains(relative))
+        os.write(target, "#if __INCLUDE_LEVEL__ /* ScalaISL: compiled only where included */\n" +
+          os.read(file) + "\n#endif\n", createFolders = true)
+      else os.copy(file, target, createFolders = true)
+    }
+    val missing = units.filterNot(unit => os.exists(isl / os.SubPath(unit)))
+    if (missing.nonEmpty) throw new Exception(s"ISL compilation units not found: $missing")
+
+    os.copy(build / "isl_config.h", isl / "isl_config.h")
+    os.copy(build / "gitversion.h", isl / "gitversion.h")
+    os.copy(build / "include" / "isl" / "stdint.h", isl / "include" / "isl" / "stdint.h")
+    os.copy(source / "LICENSE", isl / "LICENSE")
+    os.write(
+      root / "scala-native.properties",
+      """project.organization = io.github.papychacal
+        |project.name = scalaisl
+        |preprocessor.defines = HAVE_CONFIG_H
+        |compile.include.paths = isl, isl/include, isl/imath_wrap
+        |compile.c.options = -std=gnu99, -w
+        |""".stripMargin
+    )
     PathRef(Task.dest)
   }
 
@@ -165,7 +210,7 @@ object `package` extends ScalaModule with IslPublishModule {
     override def forkArgs = build.forkArgs()
   }
 
-  /** The same library for Scala Native: shared sources, then the `@extern` raw layer. */
+  /** The same library for Scala Native: shared sources, the `@extern` raw layer, and ISL's C sources. */
   object native extends ScalaNativeModule with IslPublishModule {
     override def scalaVersion = build.scalaVersion()
     override def scalaNativeVersion = "0.5.13"
@@ -176,14 +221,13 @@ object `package` extends ScalaModule with IslPublishModule {
       super.generatedSources() ++ Seq(PathRef(bindings().path / "shared"), PathRef(bindings().path / "native"))
     }
 
-    /** Consumers provide `libisl` at link time; this build links its own static copy. */
-    override def nativeLinkingOptions = Task {
-      super.nativeLinkingOptions() ++ Seq(s"-L${staticLibrary().path}")
+    /** ISL itself, compiled from source when an application is linked. */
+    override def resources = Task {
+      super.resources() ++ Seq(islNativeSources())
     }
 
     object test extends ScalaNativeTests with TestModule.Munit {
       override def sources = Task.Sources(moduleDir / os.up / os.up / "test" / "src")
-      override def nativeLinkingOptions = build.native.nativeLinkingOptions()
       override def mvnDeps = super.mvnDeps() ++ Seq(
         build.munit
       )

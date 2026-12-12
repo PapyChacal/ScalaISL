@@ -28,6 +28,7 @@ object Checks:
     assert(combined.contains("Callbacks.scoped("))
     assert(combined.contains("Callbacks.persistent("))
     assert(combined.contains("@extern"))
+    assert(!combined.contains("@link"), "ISL is compiled from bundled sources, never linked with -lisl")
     assert(!combined.contains("jnr."))
     assert(combined.contains("final class Fixture"))
     val emptyClass = "final class Empty private[isl] (private[isl] val handle: NativeHandle)"

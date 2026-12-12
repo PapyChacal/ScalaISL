@@ -2,7 +2,7 @@ package com.github.papychacal.isl.unsafe
 
 import scala.scalanative.libc.stdlib
 import scala.scalanative.runtime.{fromRawPtr, toRawPtr, Intrinsics}
-import scala.scalanative.unsafe.{extern, fromCString, link, toCString, CInt, CString, Zone}
+import scala.scalanative.unsafe.{extern, fromCString, toCString, CInt, CString, Zone}
 
 /** An untyped native address: `MemorySegment` on the JVM, `Ptr[Byte]` on Scala Native. */
 type Ptr = scala.scalanative.unsafe.Ptr[Byte]
@@ -23,8 +23,8 @@ object Pointers:
 /**
  * Conversions used by the generated extern layer.
  *
- * ISL itself is linked when the application is linked: `@link("isl")` asks for
- * `-lisl`, so the linker must find `libisl` (static or shared) on its search path.
+ * ISL itself is compiled from the C sources under `scala-native/` in this jar
+ * when the application is linked; no ISL installation is needed.
  */
 private[isl] object NativeLibrary:
   /** A NUL-terminated copy of `value` in `zone`, or `null`. */
@@ -40,7 +40,6 @@ private[isl] object NativeLibrary:
     finally if pointer != null then stdlib.free(pointer)
 
 @extern
-@link("isl")
 private object RuntimeExtern:
   def isl_ctx_last_error(ctx: Ptr): CInt = extern
   def isl_ctx_last_error_msg(ctx: Ptr): CString = extern

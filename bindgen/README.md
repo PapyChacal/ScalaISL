@@ -34,7 +34,7 @@ JDK 25 while repeatedly traversing large ISL translation units.
 |---|---|
 | `shared/api.scala` | Public API, compiled on every platform |
 | `jvm/unsafe.scala` | FFM downcalls, each linked on first use; upcall trampolines |
-| `native/unsafe.scala` | Scala Native `@extern` objects, string-converting wrappers, `CFuncPtr` trampolines |
+| `native/unsafe.scala` | Scala Native `@extern` objects (no `@link`: ISL's C sources ship in the jar), string-converting wrappers, `CFuncPtr` trampolines |
 | `jvm-resources/META-INF/native-image/.../reachability-metadata.json` | Every downcall and upcall signature, trampoline reflection, bundled library resource |
 
 Both raw layers expose the same Scala signatures. Their types are `Ptr` (a

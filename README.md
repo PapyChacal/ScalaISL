@@ -24,7 +24,7 @@ This project is in an **experimental state**, is **not intended for serious or p
 |---|---|---|
 | JVM | JDK 22 or later | Bundled Linux x86-64 `libisl.so`, extracted on first use |
 | GraalVM Native Image | Tested with GraalVM CE for JDK 25; no configuration | Bundled, kept as an image resource |
-| Scala Native 0.5 | `libisl` 0.28 on the linker search path | Linked into the executable |
+| Scala Native 0.5 | None | Compiled from bundled C sources when the application is linked |
 
 - **JVM**: calls go through Java's Foreign Function & Memory (FFM) API, with no
   runtime dependency. The JDK warns about restricted methods unless the
@@ -33,11 +33,13 @@ This project is in an **experimental state**, is **not intended for serious or p
   `META-INF/native-image/io.github.papychacal/scalaisl/reachability-metadata.json`,
   generated with the bindings. It registers every FFM downcall and upcall
   signature, the callback trampolines, and the bundled library.
-- **Scala Native**: the raw layer is `@extern` declarations with `@link("isl")`.
-  Pass the directory holding `libisl` to the linker, for example
-  `nativeLinkingOptions ++ Seq("-L/path/to/isl/lib")` in Mill. A directory
-  holding only `libisl.a` links ISL statically. This build does that, with
-  ISL compiled using `--with-pic`.
+- **Scala Native**: the raw layer is `@extern` declarations. The jar ships
+  ISL's C sources under `scala-native/`, which Scala Native compiles and links
+  into the application like its own native code. An application's first link
+  compiles ISL (a few seconds; cached afterwards), with the optimisation level
+  of its build mode: unoptimised in debug builds, `-O2` or `-O3` in release
+  builds. ISL's configuration headers hold only checks common to POSIX systems
+  with clang; only Linux x86-64 has been tested.
 
 ## Current limitations
 
@@ -45,7 +47,6 @@ This project is in an **experimental state**, is **not intended for serious or p
   wrappers, such as by-value `isl_maybe_*` structs and consuming types without
   a native copy operation.
 - Distribution beyond linux-x86 has not been validated.
-- The Scala Native artifact is not published yet; use `./mill native.publishLocal`.
 - Callbacks need ISL's `void *user` argument to reach their Scala closure.
   Functions whose callback has none, such as `isl_id_set_free_user`, are
   reported in the generation report and absent from the Scala API.

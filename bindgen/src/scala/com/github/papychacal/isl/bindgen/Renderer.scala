@@ -226,7 +226,11 @@ object ScalaRenderer:
     case "String" => "CString"
     case other => other
 
-  /** Scala Native externs, wrapped so that strings convert the same way as on the JVM. */
+  /**
+   * Scala Native externs, wrapped so that strings convert the same way as on the JVM.
+   *
+   * No `@link`: ISL is compiled from the sources shipped in the jar, so `-lisl` is never needed.
+   */
   private def renderNativeUnsafe(
       functions: Vector[RawFunction],
       shapes: Vector[Shape],
@@ -264,7 +268,6 @@ object ScalaRenderer:
         s"${documentation(raw.function)}  def ${scalaIdentifier(raw.name)}(${rawParameters(raw)}): ${raw.result} =\n    $body\n"
       }.mkString("\n")
       s"""@extern
-         |@link("isl")
          |private[unsafe] object ISLExtern$part:
          |$externs
          |
@@ -273,7 +276,7 @@ object ScalaRenderer:
     }.mkString("\n")
     s"""package com.github.papychacal.isl.unsafe
        |
-       |import scala.scalanative.unsafe.{extern, link, CFuncPtr, $functionPointers, CString, Zone}
+       |import scala.scalanative.unsafe.{extern, CFuncPtr, $functionPointers, CString, Zone}
        |import com.github.papychacal.isl.Callbacks
        |
        |/** One C function pointer per native callback signature; see `Callbacks`. */
