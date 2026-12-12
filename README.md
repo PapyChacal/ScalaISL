@@ -29,9 +29,11 @@ is available explicitly through `isEqual`, and `hash` remains a separate
 operation from `hashCode`. A unified value-based equality and hashing policy is
 future work.
 
-## Quick Example
+## Examples
 
-See [`src/main/scala-3/Example.scala`](src/main/scala-3/Example.scala).
+The [guides](docs/_docs/index.md) show usage; their snippets are compiled when
+the Scaladoc site is built. The [test suite](test/src/) checks the runtime
+behaviour.
 
 The public API reports failures as `IslError`. Predicates return `Boolean`,
 status operations return `Unit`, and sizes return `Int`. Callback APIs use
@@ -54,10 +56,10 @@ installation.
 ./mill compile
 ```
 
-### Run example code
+### Run the tests
 
 ```bash
-./mill runMain com.github.papychacal.isl.Example
+./mill test
 ```
 
 ### Check the generator fixtures
