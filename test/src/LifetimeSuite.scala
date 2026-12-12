@@ -1,11 +1,6 @@
 package com.github.papychacal.isl
 
 class LifetimeSuite extends IslSuite:
-  private def collectGarbage(): Unit =
-    for _ <- 1 to 3 do
-      System.gc()
-      Thread.sleep(20)
-
   islTest("many short-lived values survive garbage collection") {
     var total = 0L
     for i <- 0 until 2000 do
@@ -46,13 +41,12 @@ class LifetimeSuite extends IslSuite:
       NativeHandle.owned(null, _ => releasedOn.add(Thread.currentThread))
       ()
     drop()
-    // Scala Native scans stacks conservatively, so this handle may survive a few collections.
-    var attempts = 0
-    while releasedOn.isEmpty && attempts < 100 do
-      collectGarbage()
-      assert(releasedOn.isEmpty, "release ran outside an ISL call")
-      Set("{ [i] : 0 <= i < 2 }").isEmpty
-      attempts += 1
+    eventually(
+      !releasedOn.isEmpty, {
+        assert(releasedOn.isEmpty, "release ran outside an ISL call")
+        Set("{ [i] : 0 <= i < 2 }").isEmpty
+      }
+    )
     assertEquals(releasedOn.peek(), Thread.currentThread)
   }
 

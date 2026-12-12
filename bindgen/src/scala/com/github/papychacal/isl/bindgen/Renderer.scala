@@ -502,7 +502,7 @@ object ScalaRenderer:
       })
       closures = users.map { (callback, user) =>
         val parameter = function.parameters(callback)
-        (userVariable(user), renderClosure(function, parameter, scalaIdentifier(parameter.name), shapes))
+        (userVariable(user), renderClosure(function, parameter, scalaIdentifier(parameter.name), shapes, functionParts, copyFunctions))
       }
       effectiveOwnership = function.resultOwnership.orElse(
         Option.when(function.name.endsWith("_alloc") || function.constructor)(Ownership.Give)
@@ -564,10 +564,25 @@ object ScalaRenderer:
     })
 
   /** A Scala function over raw arguments, registered for the callback's trampoline. */
-  private def renderClosure(function: FunctionDecl, parameter: Parameter, name: String, shapes: Map[String, Shape]): String =
+  private def renderClosure(
+      function: FunctionDecl,
+      parameter: Parameter,
+      name: String,
+      shapes: Map[String, Shape],
+      functionParts: Map[String, Int],
+      copyFunctions: Map[String, FunctionDecl]
+  ): String =
     val shape = shapes(parameter.cType.canonical)
     val visible = parameter.cType.callbackParameters.dropRight(1)
-    val taken = CallbackOwnershipRules.takenArguments.getOrElse((function.name, parameter.name), Set.empty)
+    val resultType = Model.objectType(parameter.cType.callbackResult.get)
+    // An object returned by an ISL callback is always __isl_give: ISL keeps the reference
+    // it receives, so hand it a copy while the Scala wrapper keeps its own.
+    val resultCopy = resultType.flatMap(copyFunctions.get)
+    // Every ISL callback returning a copyable object whose first argument has the same type
+    // takes that argument (map, map_descendant, at_each_domain): the wrapper must own it.
+    val takenByConvention =
+      if resultCopy.nonEmpty && visible.headOption.flatMap(Model.objectType) == resultType then Set(0) else Set.empty[Int]
+    val taken = CallbackOwnershipRules.takenArguments.getOrElse((function.name, parameter.name), Set.empty) ++ takenByConvention
     val ownedBindings = visible.zipWithIndex.collect {
       case (cType, index) if taken.contains(index) && Model.objectType(cType).nonEmpty =>
         val variable = s"_ownedArg${index + 1}"
@@ -578,7 +593,9 @@ object ScalaRenderer:
       ownedBindings.find(_._1 == index).map(_._2).getOrElse(callbackArgument(cType, s"arg${index + 1}"))
     }.mkString(", ")
     val invocation = s"$name($convertedArguments)"
-    val convertedResult = callbackResult(parameter.cType.callbackResult.get, invocation)
+    val convertedResult = resultCopy match
+      case Some(copy) => s"${nativeLibrary(copy.name, functionParts)}.${scalaIdentifier(copy.name)}($invocation.handle.pointer)"
+      case None => callbackResult(parameter.cType.callbackResult.get, invocation)
     val body =
       if ownedBindings.isEmpty then convertedResult
       else s"{ ${ownedBindings.map(_._3).mkString("; ")}; $convertedResult }"
@@ -814,7 +831,8 @@ object ScalaRenderer:
     // Keep these source-reviewed exceptions explicit until the model reads tokens for nested declarators.
     val takenArguments: Map[(String, String), Set[Int]] = Map(
       ("isl_set_foreach_point", "fn") -> Set(0),
-      ("isl_union_set_foreach_point", "fn") -> Set(0)
+      ("isl_union_set_foreach_point", "fn") -> Set(0),
+      ("isl_ast_build_set_create_leaf", "fn") -> Set(0)
     )
 
   private object OptionalObjectResults:

@@ -60,6 +60,48 @@ __isl_export char *isl_fixture_to_str(__isl_keep isl_fixture *fixture);
 
 __isl_export void isl_empty_free(__isl_take isl_empty *empty);
 
+/* Corner cases of the callback mapping. */
+
+/* A callback without a trailing user pointer cannot reach a Scala closure. */
+typedef isl_stat (*isl_fixture_plain_callback)(__isl_keep isl_fixture *value);
+__isl_export isl_stat isl_fixture_foreach_plain(__isl_keep isl_fixture *fixture,
+	isl_fixture_plain_callback callback);
+
+/* A user pointer placed before its callback is not paired with it. */
+__isl_export isl_stat isl_fixture_foreach_user_first(
+	__isl_keep isl_fixture *fixture, void *user,
+	isl_fixture_callback callback);
+
+/* Two callbacks, each followed by its own user pointer. */
+__isl_export isl_stat isl_fixture_foreach_pair(__isl_keep isl_fixture *fixture,
+	isl_bool (*test)(__isl_keep isl_fixture *value, void *user),
+	void *test_user, isl_fixture_callback callback, void *user);
+
+/* A distinct callback type with the same C signature shares a trampoline. */
+typedef isl_stat (*isl_fixture_other_callback)(__isl_keep isl_empty *value,
+	void *user);
+__isl_export isl_stat isl_fixture_foreach_empty(__isl_keep isl_fixture *fixture,
+	isl_fixture_other_callback callback, void *user);
+
+/* A callback returning an object takes its argument and gives its result. */
+__isl_export __isl_give isl_fixture *isl_fixture_map(
+	__isl_take isl_fixture *fixture,
+	__isl_give isl_fixture *(*fn)(__isl_take isl_fixture *value, void *user),
+	void *user);
+
+/* Corner cases of the raw mapping. */
+
+/* Integers narrower than int are not widened implicitly. */
+__isl_export int isl_fixture_set_char(__isl_keep isl_fixture *fixture, char c);
+
+/* An owned C string must be freed after decoding. */
+__isl_export __isl_give char *isl_fixture_describe(
+	__isl_keep isl_fixture *fixture);
+
+/* A void pointer that is not a callback's user pointer stays visible. */
+__isl_export __isl_give isl_fixture *isl_fixture_set_data(
+	__isl_take isl_fixture *fixture, void *data);
+
 isl_ctx *isl_ctx_alloc(void);
 void isl_ctx_free(isl_ctx *ctx);
 

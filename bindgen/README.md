@@ -54,6 +54,20 @@ portable choice:
 - a Scala Native `CFuncPtr` cannot capture state;
 - GraalVM Native Image must know each upcall target at build time.
 
+libclang drops ownership annotations inside function-pointer types, so callback
+ownership follows ISL's conventions, checked against the ISL 0.28 headers:
+
+- an object returned by a callback is always `__isl_give`; the closure's result
+  is copied, so ISL and the Scala wrapper each hold a reference;
+- when that result type has a copy function and the first callback argument has
+  the same type (`map`, `map_descendant`, `at_each_domain`), the argument is
+  `__isl_take` and is wrapped as owned;
+- other taken arguments are listed in `CallbackOwnershipRules`; unlisted ones
+  are wrapped as borrowed, which leaks the reference ISL gave up but never frees
+  it twice;
+- a result without a copy function (`isl_printer` in `print_for`) is returned
+  unchanged; the closure must return the printer it received.
+
 A callback that throws must not unwind through C frames. The trampoline records
 the exception, returns ISL's error value (`-1` or `NULL`), and the enclosing
 ScalaISL call rethrows the exception. A callback parameter without a following

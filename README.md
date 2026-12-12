@@ -49,6 +49,10 @@ This project is in an **experimental state**, is **not intended for serious or p
 - Callbacks need ISL's `void *user` argument to reach their Scala closure.
   Functions whose callback has none, such as `isl_id_set_free_user`, are
   reported in the generation report and absent from the Scala API.
+- Objects that ISL transfers to a traversal callback (for example the elements
+  passed by `ValList.foreach`) are wrapped as borrowed, so they leak rather than
+  being released. libclang does not expose ownership annotations on callback
+  parameters; the exceptions handled so far are listed in the generator README.
 
 ### Equality and hashing
 

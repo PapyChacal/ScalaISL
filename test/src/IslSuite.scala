@@ -21,3 +21,22 @@ abstract class IslSuite extends FunSuite:
 
   def coordinate(point: Point, position: Int): Long =
     point.coordinateVal(DimType.IslDimSet, position).numSi
+
+  def collectGarbage(): Unit =
+    for _ <- 1 to 3 do
+      System.gc()
+      Thread.sleep(20)
+
+  /**
+   * Collect garbage until `condition` holds, running `step` after each collection.
+   *
+   * Collection is not deterministic, and Scala Native scans stacks conservatively,
+   * so an unreachable object may survive a few collections.
+   */
+  def eventually(condition: => Boolean, step: => Unit = ())(using munit.Location): Unit =
+    var attempts = 0
+    while !condition && attempts < 100 do
+      collectGarbage()
+      step
+      attempts += 1
+    assert(condition, s"condition still false after $attempts collections")
