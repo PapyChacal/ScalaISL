@@ -1,0 +1,10 @@
+index: index.md
+subsection:
+  - title: Scala API conventions
+    page: scala-api.md
+  - title: Results and errors
+    page: results-and-errors.md
+  - title: Lifetimes and callbacks
+    page: lifetimes-and-callbacks.md
+  - title: Equality and hashing
+    page: equality-and-hashing.md
