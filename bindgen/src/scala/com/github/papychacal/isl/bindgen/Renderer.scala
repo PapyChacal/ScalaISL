@@ -107,6 +107,15 @@ object ScalaRenderer:
         case value if integer64(value) => Right("Long")
         case value => Left(s"unsupported by-value C type '$value'")
 
+  /**
+   * Object types whose owned wrappers never release their native object.
+   *
+   * A context can only be freed once every object referencing it is freed, and the
+   * JVM cleaner runs in no particular order, so releasing contexts would mostly fail
+   * and do so from the cleaner thread while the context may still be in use.
+   */
+  private val NeverReleased = Set("isl_ctx")
+
   private def renderApi(
       model: IslModel,
       functions: Vector[FunctionDecl],
@@ -136,7 +145,8 @@ object ScalaRenderer:
       val companionCandidates = functions.filter(f => Model.objectType(f.result).contains(objectType))
         .filterNot(f => f.parameters.headOption.flatMap(p => Model.objectType(p.cType)).contains(objectType))
       val companionMethods = renderPublicMethods(companionCandidates, Some(objectType), hasReceiver = false, model, callbackNames, functionParts, copyFunctions, contextGetters, diagnostics)
-      val free = freeFunctions.get(objectType).map(f => s"pointer => ${nativeLibrary(f.name, functionParts)}.${scalaIdentifier(f.name)}(pointer)")
+      val free = freeFunctions.get(objectType).filterNot(_ => NeverReleased.contains(objectType))
+        .map(f => s"pointer => ${nativeLibrary(f.name, functionParts)}.${scalaIdentifier(f.name)}(pointer)")
         .getOrElse("_ => ()")
       val copyMethod = copyFunctions.get(objectType).flatMap { function =>
         contextExpression(objectType, "handle.pointer", contextGetters, functionParts) match

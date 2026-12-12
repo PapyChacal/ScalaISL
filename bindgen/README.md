@@ -48,6 +48,8 @@ The public wrapper classes therefore share a small internal `NativeHandle`:
 - an **owned** handle registers the corresponding `isl_*_free` function with a
   JVM `Cleaner`;
 - a **borrowed** handle does not register any cleanup action;
+- contexts (`isl_ctx`) are never released: ISL frees a context only after every
+  object referencing it, and cleaner actions run in no particular order;
 - a `__isl_take` argument is copied when ISL provides a copy function, so a
   Scala method call does not unexpectedly consume its receiver or argument.
 

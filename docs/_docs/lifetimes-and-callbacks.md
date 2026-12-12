@@ -28,6 +28,9 @@ val domain: Set = makeDomain
 Values supplied to a callback are valid for the duration of that callback and
 need no manual cleanup.
 
+Contexts are the exception: a `Ctx` is never released. Create one context and
+share it, rather than creating a context per operation.
+
 ## Transformations remain value-like
 
 Transformations preserve their inputs. Chaining is convenient, while retaining

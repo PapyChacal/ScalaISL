@@ -60,4 +60,7 @@ __isl_export char *isl_fixture_to_str(__isl_keep isl_fixture *fixture);
 
 __isl_export void isl_empty_free(__isl_take isl_empty *empty);
 
+isl_ctx *isl_ctx_alloc(void);
+void isl_ctx_free(isl_ctx *ctx);
+
 #endif
