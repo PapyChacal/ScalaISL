@@ -14,7 +14,32 @@ This project is in an **experimental state**, is **not intended for serious or p
 - Ownership-aware wrappers with best-effort `Cleaner` release, run on the thread
   calling ISL; contexts are never released. Use ScalaISL from one thread at a time.
 - Generated Scaladoc recovered from ISL headers and implementation files.
-- A Scala 3/libclang binding generator and a [`jnr-ffi`](https://github.com/jnr/jnr-ffi) JVM runtime.
+- Callbacks as plain Scala closures; an exception thrown by a callback is rethrown by the ISL call.
+- A Scala 3/libclang binding generator.
+- One public API on three platforms: the JVM, GraalVM Native Image, and Scala Native.
+
+## Platforms
+
+| Platform | Requirements | ISL library |
+|---|---|---|
+| JVM | JDK 22 or later | Bundled Linux x86-64 `libisl.so`, extracted on first use |
+| GraalVM Native Image | Tested with GraalVM CE for JDK 25; no configuration | Bundled, kept as an image resource |
+| Scala Native 0.5 | None | Compiled from bundled C sources when the application is linked |
+
+- **JVM**: calls go through Java's Foreign Function & Memory (FFM) API, with no
+  runtime dependency. The JDK warns about restricted methods unless the
+  application runs with `--enable-native-access=ALL-UNNAMED`.
+- **GraalVM Native Image**: the jar ships
+  `META-INF/native-image/io.github.papychacal/scalaisl/reachability-metadata.json`,
+  generated with the bindings. It registers every FFM downcall and upcall
+  signature, the callback trampolines, and the bundled library.
+- **Scala Native**: the raw layer is `@extern` declarations. The jar ships
+  ISL's C sources under `scala-native/`, which Scala Native compiles and links
+  into the application like its own native code. An application's first link
+  compiles ISL (a few seconds; cached afterwards), with the optimisation level
+  of its build mode: unoptimised in debug builds, `-O2` or `-O3` in release
+  builds. ISL's configuration headers hold only checks common to POSIX systems
+  with clang; only Linux x86-64 has been tested.
 
 ## Current limitations
 
@@ -22,6 +47,13 @@ This project is in an **experimental state**, is **not intended for serious or p
   wrappers, such as by-value `isl_maybe_*` structs and consuming types without
   a native copy operation.
 - Distribution beyond linux-x86 has not been validated.
+- Callbacks need ISL's `void *user` argument to reach their Scala closure.
+  Functions whose callback has none, such as `isl_id_set_free_user`, are
+  reported in the generation report and absent from the Scala API.
+- Objects that ISL transfers to a traversal callback (for example the elements
+  passed by `ValList.foreach`) are wrapped as borrowed, so they leak rather than
+  being released. libclang does not expose ownership annotations on callback
+  parameters; the exceptions handled so far are listed in the generator README.
 
 ### Equality and hashing
 
@@ -59,9 +91,17 @@ installation.
 
 ### Run the tests
 
+The same suites run on each platform.
+
 ```bash
-./mill test
+./mill test                # JVM
+./mill native.test         # Scala Native
+./mill graal.nativeRun     # GraalVM Native Image (downloads GraalVM CE)
 ```
+
+`graal` takes JUnit's reflection metadata from the GraalVM tracing agent. It
+discards what the agent records about ScalaISL itself, so the image relies on
+the metadata shipped in the jar, as an application's image would.
 
 ### Check the generator fixtures
 
@@ -79,7 +119,7 @@ The Scaladoc site combines the user guides in [`docs/_docs`](docs/_docs) with
 the generated API reference. Its Scala examples are compiled during the build,
 so documentation changes fail when a snippet no longer matches the public API.
 
-Generated Scala sources live only in Mill task output. They are regenerated
+Generated sources live only in Mill task output (`out/bindings.dest`). They are regenerated
 from the downloaded ISL sources and are not committed.
 
 ### Publish locally

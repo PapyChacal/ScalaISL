@@ -9,33 +9,69 @@ final case class RenderedFile(name: String, contents: String)
 final case class RenderingResult(files: Vector[RenderedFile], diagnostics: Vector[String])
 
 object ScalaRenderer:
-  private final case class Callback(name: String, cType: CType)
+  /**
+   * A raw native function: Scala types shared by both platforms.
+   *
+   * Types are `Ptr`, `String` (a C string), `Int`, `Long`, `Float`, `Double`,
+   * `Boolean` and, for results only, `Unit`. A callback is passed as the `Ptr`
+   * of its trampoline.
+   */
+  private final case class RawFunction(function: FunctionDecl, result: String, parameters: Vector[(String, String)]):
+    def name: String = function.name
+    def takesResultString: Boolean = result == "String" && function.resultOwnership.contains(Ownership.Give)
+
+  /**
+   * One native callback signature, served by one trampoline per platform.
+   *
+   * The last C parameter is ISL's `void *user`, which carries the registry key of
+   * the Scala function; that function receives the other parameters.
+   */
+  private final case class Shape(index: Int, result: String, parameters: Vector[String]):
+    def stub: String = s"shape$index"
+    def method: String = s"invoke$index"
+    def scalaParameters: Vector[String] = parameters.init
+    def closureType: String = s"(${scalaParameters.mkString(", ")}) => $result"
+
+  /** Generated file locations, relative to the generator's output directory. */
+  object Layout:
+    val shared = "shared"
+    val jvm = "jvm"
+    val native = "native"
+    val jvmResources = "jvm-resources"
+    val metadata = s"$jvmResources/META-INF/native-image/io.github.papychacal/scalaisl/reachability-metadata.json"
 
   def render(model: IslModel): RenderingResult =
     val diagnostics = mutable.ArrayBuffer.empty[String]
-    val callbacks = collectCallbacks(model)
-    val callbackNames = callbacks.map(callback => callback.cType.canonical -> callback.name).toMap
+    val shapes = collectShapes(model)
     val rawFunctions = model.functions.flatMap { function =>
-      rawSignature(function, callbackNames) match
-        case Right(signature) => Some(function -> signature)
+      rawFunction(function) match
+        case Right(raw) => Some(raw)
         case Left(reason) =>
           diagnostics += s"unsupported raw declaration ${function.signature}: $reason"
           None
     }
     val functionParts = rawFunctions.grouped(200).zipWithIndex.flatMap { (group, index) =>
-      group.map(_._1.name -> index)
+      group.map(_.name -> index)
     }.toMap
 
-    val unsafe = renderUnsafe(rawFunctions, callbacks, functionParts)
-    val api = renderApi(model, rawFunctions.map(_._1), callbackNames, functionParts, diagnostics)
+    val api = renderApi(model, rawFunctions.map(_.function), shapes, functionParts, diagnostics)
     RenderingResult(
-      Vector(RenderedFile("unsafe.scala", unsafe), RenderedFile("api.scala", api)),
+      Vector(
+        RenderedFile(s"${Layout.shared}/api.scala", api),
+        RenderedFile(s"${Layout.jvm}/unsafe.scala", renderJvmUnsafe(rawFunctions, shapes.values.toVector.distinct, functionParts)),
+        RenderedFile(s"${Layout.native}/unsafe.scala", renderNativeUnsafe(rawFunctions, shapes.values.toVector.distinct, functionParts)),
+        RenderedFile(Layout.metadata, renderNativeImageMetadata(rawFunctions, shapes.values.toVector.distinct))
+      ),
       diagnostics.toVector.sorted
     )
 
   def write(result: RenderingResult, output: Path): Unit =
     Files.createDirectories(output)
-    result.files.foreach(file => Files.writeString(output.resolve(file.name), file.contents, StandardCharsets.UTF_8))
+    result.files.foreach { file =>
+      val path = output.resolve(file.name)
+      Files.createDirectories(path.getParent)
+      Files.writeString(path, file.contents, StandardCharsets.UTF_8)
+    }
     Files.writeString(
       output.resolve("generation-report.txt"),
       if result.diagnostics.isEmpty then "All declarations were mapped.\n"
@@ -43,69 +79,272 @@ object ScalaRenderer:
       StandardCharsets.UTF_8
     )
 
-  private def collectCallbacks(model: IslModel): Vector[Callback] =
-    model.functions.iterator.flatMap(_.parameters.iterator.map(_.cType).filter(_.isCallback))
-      .toVector.distinctBy(_.canonical).sortBy(_.canonical).zipWithIndex
-      .map((cType, index) => Callback(s"Callback${index + 1}", cType))
+  /** Callback types, by canonical spelling, that a trampoline can serve. */
+  private def collectShapes(model: IslModel): scala.collection.immutable.Map[String, Shape] =
+    val callbackTypes = model.functions.iterator.flatMap(_.parameters.iterator.map(_.cType).filter(_.isCallback))
+      .toVector.distinctBy(_.canonical)
+    val signatures = callbackTypes.flatMap(cType => callbackSignature(cType).toOption.map(cType.canonical -> _))
+    val indices = signatures.map(_._2).distinct.sortBy(_.toString).zipWithIndex.toMap
+    signatures.map { (canonical, signature) =>
+      canonical -> Shape(indices(signature) + 1, signature._1, signature._2)
+    }.toMap
 
-  private def renderUnsafe(
-      functions: Vector[(FunctionDecl, String)],
-      callbacks: Vector[Callback],
-      functionParts: Map[String, Int]
-  ): String =
-    val callbackText = callbacks.map { callback =>
-      val result = rawType(callback.cType.callbackResult.get, Map.empty).getOrElse("Unit")
-      val params = callback.cType.callbackParameters.zipWithIndex.map { (parameter, index) =>
-        s"arg${index + 1}: ${rawType(parameter, Map.empty).getOrElse("Pointer")}" 
-      }.mkString(", ")
-      s"""trait ${callback.name}:
-         |  @Delegate def invoke($params): $result
-         |""".stripMargin
-    }.mkString("\n")
-    val libraries = functions.groupBy((function, _) => functionParts(function.name)).toVector.sortBy(_._1).map { (part, declarations) =>
-      val methods = declarations.map { (function, signature) =>
-        val docs = documentation(function)
-        s"$docs  $signature"
-      }.mkString("\n\n")
-      s"trait ISLLibrary$part:\n$methods"
-    }.mkString("\n\n")
-    val instances = functionParts.values.toSet.toVector.sorted.map { part =>
-      s"  lazy val part$part: ISLLibrary$part = NativeLibrary.load(classOf[ISLLibrary$part])"
-    }.mkString("\n")
-    s"""package com.github.papychacal.isl.unsafe
-       |
-       |import jnr.ffi.Pointer
-       |import jnr.ffi.annotations.Delegate
-       |
-       |$callbackText
-       |$libraries
-       |
-       |object ISLLibrary:
-       |$instances
-       |""".stripMargin
-
-  private def rawSignature(function: FunctionDecl, callbackNames: Map[String, String]): Either[String, String] =
+  private def callbackSignature(cType: CType): Either[String, (String, Vector[String])] =
     for
-      result <- rawType(function.result, callbackNames)
-      parameters <- sequence(function.parameters.map { parameter =>
-        rawType(parameter.cType, callbackNames).map(tpe => s"${scalaIdentifier(parameter.name)}: $tpe")
-      })
-    yield s"def ${scalaIdentifier(function.name)}(${parameters.mkString(", ")}): $result"
+      result <- rawType(cType.callbackResult.get)
+      parameters <- sequence(cType.callbackParameters.map(rawType))
+      _ <- Either.cond(parameters.lastOption.contains("Ptr") && cType.callbackParameters.lastOption.exists(isVoidPointer),
+        (), s"callback ${cType.spelling} does not end with a void *user parameter")
+      _ <- Either.cond(!(result +: parameters).contains("String"), (), s"callback ${cType.spelling} passes a C string")
+      _ <- Either.cond(trampolineErrorValue(result, jvm = true).nonEmpty, (), s"callback ${cType.spelling} has no error value")
+    yield (result, parameters)
 
-  private def rawType(cType: CType, callbackNames: Map[String, String]): Either[String, String] =
-    if cType.isCallback then callbackNames.get(cType.canonical).toRight(s"unregistered callback ${cType.spelling}")
+  private def isVoidPointer(cType: CType): Boolean =
+    !cType.isCallback && cType.pointee.exists(t => normalize(t.canonical) == "void")
+
+  /** The value a trampoline returns to ISL when the Scala function threw. */
+  private def trampolineErrorValue(result: String, jvm: Boolean): Option[String] = result match
+    case "Int" => Some("-1")
+    case "Long" => Some("-1L")
+    case "Ptr" => Some(if jvm then "MemorySegment.NULL" else "null")
+    case "Unit" => Some("()")
+    case _ => None
+
+  private def rawFunction(function: FunctionDecl): Either[String, RawFunction] =
+    for
+      result <- rawType(function.result)
+      parameters <- sequence(function.parameters.map { parameter =>
+        rawType(parameter.cType).map(scalaIdentifier(parameter.name) -> _)
+      })
+    yield RawFunction(function, result, parameters)
+
+  private def rawType(cType: CType): Either[String, String] =
+    if cType.isCallback then Right("Ptr")
     else if cType.isPointer && cType.pointee.exists(t => normalize(t.canonical) == "char") then Right("String")
-    else if cType.isPointer then Right("Pointer")
+    else if cType.isPointer then Right("Ptr")
     else
       normalize(cType.canonical) match
         case "void" => Right("Unit")
         case "_Bool" | "bool" => Right("Boolean")
         case "float" => Right("Float")
-        case "double" | "long double" => Right("Double")
+        case "double" => Right("Double")
+        case value if narrowInteger(value) => Left(s"unsupported narrow by-value C type '$value'")
         case value if value.startsWith("enum ") => Right("Int")
         case value if integer32(value) => Right("Int")
         case value if integer64(value) => Right("Long")
         case value => Left(s"unsupported by-value C type '$value'")
+
+  /** Raw files differ per platform; their Scala signatures do not. */
+  private def rawParameters(raw: RawFunction): String =
+    raw.parameters.map((name, tpe) => s"$name: $tpe").mkString(", ")
+
+  private def rawParts(functions: Vector[RawFunction], functionParts: Map[String, Int]): Vector[(Int, Vector[RawFunction])] =
+    functions.groupBy(raw => functionParts(raw.name)).toVector.sortBy(_._1)
+
+  private def jvmLayout(raw: String): String = raw match
+    case "Ptr" | "String" => "ADDRESS"
+    case "Int" => "JAVA_INT"
+    case "Long" => "JAVA_LONG"
+    case "Float" => "JAVA_FLOAT"
+    case "Double" => "JAVA_DOUBLE"
+    case "Boolean" => "JAVA_BOOLEAN"
+
+  private def jvmDescriptor(result: String, parameters: Vector[String]): String =
+    if result == "Unit" then s"FunctionDescriptor.ofVoid(${parameters.map(jvmLayout).mkString(", ")})"
+    else s"FunctionDescriptor.of(${(result +: parameters).map(jvmLayout).mkString(", ")})"
+
+  private def jvmCarrier(raw: String): String = raw match
+    case "Ptr" | "String" => "MemorySegment"
+    case other => other
+
+  /** FFM downcalls: each function links its `MethodHandle` on first use. */
+  private def renderJvmUnsafe(
+      functions: Vector[RawFunction],
+      shapes: Vector[Shape],
+      functionParts: Map[String, Int]
+  ): String =
+    val trampolines = shapes.sortBy(_.index).map { shape =>
+      val parameters = shape.parameters.zipWithIndex.map((tpe, i) => s"arg${i + 1}: ${jvmCarrier(tpe)}")
+      val arguments = shape.scalaParameters.indices.map(i => s"arg${i + 1}").mkString(", ")
+      val user = s"arg${shape.parameters.size}"
+      val invocation = s"Callbacks.lookup[${shape.closureType}]($user)($arguments)"
+      val body = if shape.result == "Ptr" then s"NativeLibrary.address($invocation)" else invocation
+      s"""  def ${shape.method}(${parameters.mkString(", ")}): ${jvmCarrier(shape.result)} =
+         |    Callbacks.guard(${trampolineErrorValue(shape.result, jvm = true).get})($body)
+         |  lazy val ${shape.stub}: Ptr =
+         |    NativeLibrary.upcall(this, "${shape.method}", ${jvmDescriptor(shape.result, shape.parameters)})
+         |""".stripMargin
+    }.mkString
+    val libraries = rawParts(functions, functionParts).map { (part, declarations) =>
+      val methods = declarations.zipWithIndex.map { (raw, index) =>
+        val handle = s"handle$index"
+        val arguments = raw.parameters.map { (name, tpe) =>
+          tpe match
+            case "Ptr" => s"NativeLibrary.address($name)"
+            case "String" => s"NativeLibrary.cString(__arena, $name)"
+            case _ => name
+        }.mkString(", ")
+        val invocation = s"__h.invokeExact($arguments)"
+        val call = raw.result match
+          case "Unit" => s"($invocation: Unit)"
+          case "Ptr" => s"$invocation.asInstanceOf[MemorySegment]"
+          case "String" =>
+            val decode = if raw.takesResultString then "takeString" else "string"
+            s"NativeLibrary.$decode($invocation.asInstanceOf[MemorySegment])"
+          case tpe => s"$invocation.asInstanceOf[$tpe]"
+        val body =
+          if raw.parameters.exists(_._2 == "String") then
+            s"""    val __arena = Arena.ofConfined()
+               |    try $call
+               |    finally __arena.close()""".stripMargin
+          else s"    $call"
+        s"""  private var $handle: MethodHandle = null
+           |${documentation(raw.function)}  def ${scalaIdentifier(raw.name)}(${rawParameters(raw)}): ${raw.result} =
+           |    var __h = $handle
+           |    if __h == null then
+           |      __h = NativeLibrary.downcall("${raw.name}", ${jvmDescriptor(raw.result, raw.parameters.map(_._2))})
+           |      $handle = __h
+           |$body
+           |""".stripMargin
+      }.mkString("\n")
+      s"object ISLLibrary$part:\n$methods"
+    }.mkString("\n")
+    s"""package com.github.papychacal.isl.unsafe
+       |
+       |import java.lang.foreign.{Arena, FunctionDescriptor, MemorySegment}
+       |import java.lang.foreign.ValueLayout.*
+       |import java.lang.invoke.MethodHandle
+       |import com.github.papychacal.isl.Callbacks
+       |
+       |/** One upcall per native callback signature; see `Callbacks`. */
+       |object Trampolines:
+       |$trampolines
+       |$libraries
+       |""".stripMargin
+
+  private def nativeCarrier(raw: String): String = raw match
+    case "String" => "CString"
+    case other => other
+
+  /**
+   * Scala Native externs, wrapped so that strings convert the same way as on the JVM.
+   *
+   * No `@link`: ISL is compiled from the sources shipped in the jar, so `-lisl` is never needed.
+   */
+  private def renderNativeUnsafe(
+      functions: Vector[RawFunction],
+      shapes: Vector[Shape],
+      functionParts: Map[String, Int]
+  ): String =
+    val trampolines = shapes.sortBy(_.index).map { shape =>
+      val parameters = shape.parameters.zipWithIndex.map((tpe, i) => s"arg${i + 1}: $tpe")
+      val arguments = shape.scalaParameters.indices.map(i => s"arg${i + 1}").mkString(", ")
+      val user = s"arg${shape.parameters.size}"
+      val types = (shape.parameters :+ shape.result).mkString(", ")
+      s"""  val ${shape.stub}: Ptr = CFuncPtr.toPtr(
+         |    CFuncPtr${shape.parameters.size}.fromScalaFunction[$types] { (${parameters.mkString(", ")}) =>
+         |      Callbacks.guard(${trampolineErrorValue(shape.result, jvm = false).get})(Callbacks.lookup[${shape.closureType}]($user)($arguments))
+         |    }
+         |  ).asInstanceOf[Ptr]
+         |""".stripMargin
+    }.mkString
+    val functionPointers = shapes.map(_.parameters.size).distinct.sorted.map(n => s"CFuncPtr$n").mkString(", ")
+    val libraries = rawParts(functions, functionParts).map { (part, declarations) =>
+      val externs = declarations.map { raw =>
+        val parameters = raw.parameters.map((name, tpe) => s"$name: ${nativeCarrier(tpe)}").mkString(", ")
+        s"  def ${scalaIdentifier(raw.name)}($parameters): ${nativeCarrier(raw.result)} = extern"
+      }.mkString("\n")
+      val methods = declarations.map { raw =>
+        val arguments = raw.parameters.map { (name, tpe) =>
+          if tpe == "String" then s"NativeLibrary.cString($name)(using __zone)" else name
+        }.mkString(", ")
+        val invocation = s"ISLExtern$part.${scalaIdentifier(raw.name)}($arguments)"
+        val call = raw.result match
+          case "String" => s"NativeLibrary.${if raw.takesResultString then "takeString" else "string"}($invocation)"
+          case _ => invocation
+        val body =
+          if raw.parameters.exists(_._2 == "String") then s"Zone.acquire { (__zone: Zone) => $call }"
+          else call
+        s"${documentation(raw.function)}  def ${scalaIdentifier(raw.name)}(${rawParameters(raw)}): ${raw.result} =\n    $body\n"
+      }.mkString("\n")
+      s"""@extern
+         |private[unsafe] object ISLExtern$part:
+         |$externs
+         |
+         |object ISLLibrary$part:
+         |$methods""".stripMargin
+    }.mkString("\n")
+    s"""package com.github.papychacal.isl.unsafe
+       |
+       |import scala.scalanative.unsafe.{extern, CFuncPtr, $functionPointers, CString, Zone}
+       |import com.github.papychacal.isl.Callbacks
+       |
+       |/** One C function pointer per native callback signature; see `Callbacks`. */
+       |object Trampolines:
+       |$trampolines
+       |$libraries
+       |""".stripMargin
+
+  private def metadataType(raw: String): String = raw match
+    case "Unit" => "void"
+    case "Ptr" | "String" => "void*"
+    case "Int" => "jint"
+    case "Long" => "jlong"
+    case "Float" => "jfloat"
+    case "Double" => "jdouble"
+    case "Boolean" => "jboolean"
+
+  private def jvmClassName(raw: String): String = raw match
+    case "Ptr" | "String" => "java.lang.foreign.MemorySegment"
+    case other => other.toLowerCase
+
+  private def jsonStrings(values: Seq[String]): String = values.map(v => s"\"$v\"").mkString("[", ", ", "]")
+
+  /**
+   * GraalVM Native Image metadata shipped in the JVM jar.
+   *
+   * Native Image compiles FFM call stubs ahead of time, so it must know every
+   * downcall and upcall signature. It must also keep the bundled library resource
+   * and the trampoline methods targeted by upcalls.
+   */
+  private def renderNativeImageMetadata(functions: Vector[RawFunction], shapes: Vector[Shape]): String =
+    val trampolineClass = "com.github.papychacal.isl.unsafe.Trampolines$"
+    val free = ("Unit", Vector("Ptr"))
+    val downcalls = (functions.map(raw => (raw.result, raw.parameters.map(_._2))) :+ free)
+      .map((result, parameters) => (metadataType(result), parameters.map(metadataType)))
+      .distinct.sortBy(_.toString)
+      .map((result, parameters) =>
+        s"""      { "returnType": "$result", "parameterTypes": ${jsonStrings(parameters)} }""")
+    val sortedShapes = shapes.sortBy(_.index)
+    // Plain upcall signatures: GraalVM 25.0 ignores the newer "directUpcalls" form.
+    val upcalls = sortedShapes.map(shape => (metadataType(shape.result), shape.parameters.map(metadataType))).distinct
+      .map((result, parameters) =>
+        s"""      { "returnType": "$result", "parameterTypes": ${jsonStrings(parameters)} }""")
+    val methods = sortedShapes.map { shape =>
+      s"""        { "name": "${shape.method}", "parameterTypes": ${jsonStrings(shape.parameters.map(jvmClassName))} }"""
+    }
+    s"""{
+       |  "resources": [
+       |    { "glob": "native/*" }
+       |  ],
+       |  "reflection": [
+       |    {
+       |      "type": "$trampolineClass",
+       |      "methods": [
+       |${methods.mkString(",\n")}
+       |      ]
+       |    }
+       |  ],
+       |  "foreign": {
+       |    "downcalls": [
+       |${downcalls.mkString(",\n")}
+       |    ],
+       |    "upcalls": [
+       |${upcalls.mkString(",\n")}
+       |    ]
+       |  }
+       |}
+       |""".stripMargin
 
   /**
    * Object types whose owned wrappers never release their native object.
@@ -119,7 +358,7 @@ object ScalaRenderer:
   private def renderApi(
       model: IslModel,
       functions: Vector[FunctionDecl],
-      callbackNames: Map[String, String],
+      shapes: Map[String, Shape],
       functionParts: Map[String, Int],
       diagnostics: mutable.ArrayBuffer[String]
   ): String =
@@ -141,10 +380,10 @@ object ScalaRenderer:
       val className = scalaTypeName(objectType)
       val instanceCandidates = functions.filter(f => f.parameters.headOption.flatMap(p => Model.objectType(p.cType)).contains(objectType))
         .filterNot(f => f.name.endsWith("_free") || f.name.endsWith("_copy"))
-      val instanceMethods = renderPublicMethods(instanceCandidates, Some(objectType), hasReceiver = true, model, callbackNames, functionParts, copyFunctions, contextGetters, diagnostics)
+      val instanceMethods = renderPublicMethods(instanceCandidates, Some(objectType), hasReceiver = true, model, shapes, functionParts, copyFunctions, contextGetters, diagnostics)
       val companionCandidates = functions.filter(f => Model.objectType(f.result).contains(objectType))
         .filterNot(f => f.parameters.headOption.flatMap(p => Model.objectType(p.cType)).contains(objectType))
-      val companionMethods = renderPublicMethods(companionCandidates, Some(objectType), hasReceiver = false, model, callbackNames, functionParts, copyFunctions, contextGetters, diagnostics)
+      val companionMethods = renderPublicMethods(companionCandidates, Some(objectType), hasReceiver = false, model, shapes, functionParts, copyFunctions, contextGetters, diagnostics)
       val free = freeFunctions.get(objectType).filterNot(_ => NeverReleased.contains(objectType))
         .map(f => s"pointer => ${nativeLibrary(f.name, functionParts)}.${scalaIdentifier(f.name)}(pointer)")
         .getOrElse("_ => ()")
@@ -166,8 +405,8 @@ object ScalaRenderer:
         val declaration = s"final class $className private[isl] (private[isl] val handle: NativeHandle)"
         if classBody.isEmpty then declaration else s"$declaration:\n$classBody"
       val wrappers =
-        s"""  private[isl] def owned(pointer: Pointer): $className = new $className(NativeHandle.owned(pointer, $free))
-           |  private[isl] def borrowed(pointer: Pointer): $className = new $className(NativeHandle.borrowed(pointer))""".stripMargin
+        s"""  private[isl] def owned(pointer: Ptr): $className = new $className(NativeHandle.owned(pointer, $free))
+           |  private[isl] def borrowed(pointer: Ptr): $className = new $className(NativeHandle.borrowed(pointer))""".stripMargin
       s"""$classDefinition
          |
          |object $className:
@@ -181,12 +420,12 @@ object ScalaRenderer:
         functions.filter(f => Model.objectType(f.result).contains(objectType)).map(_.name)
     }.toSet
     val globals = renderPublicMethods(functions.filterNot(f => objectFunctionNames.contains(f.name)), None, hasReceiver = false, model,
-      callbackNames, functionParts, copyFunctions, contextGetters, diagnostics)
+      shapes, functionParts, copyFunctions, contextGetters, diagnostics)
 
     s"""package com.github.papychacal.isl
        |
-       |import jnr.ffi.Pointer
        |import com.github.papychacal.isl.{unsafe => native}
+       |import com.github.papychacal.isl.unsafe.Ptr
        |
        |$enums
        |$classes
@@ -199,14 +438,14 @@ object ScalaRenderer:
       owner: Option[String],
       hasReceiver: Boolean,
       model: IslModel,
-      callbackNames: Map[String, String],
+      shapes: Map[String, Shape],
       functionParts: Map[String, Int],
       copyFunctions: Map[String, FunctionDecl],
       contextGetters: Map[String, FunctionDecl],
       diagnostics: mutable.ArrayBuffer[String]
   ): String =
     def render(stripGetFrom: FunctionDecl => Boolean) = functions.flatMap { function =>
-      renderPublicMethod(function, owner, hasReceiver, model, callbackNames, functionParts, copyFunctions, contextGetters,
+      renderPublicMethod(function, owner, hasReceiver, model, shapes, functionParts, copyFunctions, contextGetters,
         stripGet = stripGetFrom(function)) match
         case Right(method) => Some(method)
         case Left(reason) =>
@@ -232,7 +471,7 @@ object ScalaRenderer:
       owner: Option[String],
       hasReceiver: Boolean,
       model: IslModel,
-      callbackNames: Map[String, String],
+      shapes: Map[String, Shape],
       functionParts: Map[String, Int],
       copyFunctions: Map[String, FunctionDecl],
       contextGetters: Map[String, FunctionDecl],
@@ -241,10 +480,15 @@ object ScalaRenderer:
     if function.result.isCallback then
       return Left("returning a native callback requires an explicit lifetime policy")
     val dropped = if hasReceiver then 1 else 0
-    val visibleParameters = function.parameters.drop(dropped)
+    val persistent = persistentCallback(function)
+    def userVariable(index: Int) = if persistent then s"_callback${index + 1}" else s"_user${index + 1}"
     for
-      resultType <- publicResultType(function, model, callbackNames)
-      parameterTypes <- sequence(visibleParameters.map(p => publicType(p.cType, model, callbackNames, isResult = false)))
+      users <- callbackUsers(function)
+      userIndices = users.map(_._2).toSet
+      visibleParameters = function.parameters.zipWithIndex.drop(dropped)
+        .filterNot((_, index) => userIndices.contains(index)).map(_._1)
+      resultType <- publicResultType(function, model, shapes)
+      parameterTypes <- sequence(visibleParameters.map(p => publicType(p.cType, model, shapes, isResult = false)))
       context <- callContext(function, hasReceiver, model, contextGetters, functionParts)
       arguments <- sequence(function.parameters.zipWithIndex.map { (parameter, index) =>
         if hasReceiver && index == 0 then
@@ -254,22 +498,20 @@ object ScalaRenderer:
                 .map(copy => s"${nativeLibrary(copy.name, functionParts)}.${scalaIdentifier(copy.name)}(handle.pointer)")
                 .toRight(s"receiver is __isl_take but has no copy function")
             case _ => Right("handle.pointer")
-        else renderArgument(function, parameter, scalaIdentifier(parameter.name), model, callbackNames, functionParts, copyFunctions)
+        else if userIndices.contains(index) then
+          Right(if persistent then s"${userVariable(index)}.user" else userVariable(index))
+        else if parameter.cType.isCallback then Right(s"native.Trampolines.${shapes(parameter.cType.canonical).stub}")
+        else renderArgument(parameter, scalaIdentifier(parameter.name), functionParts, copyFunctions)
       })
-      persistent = persistentCallback(function)
-      callbackBindings =
-        if persistent then function.parameters.zip(arguments).zipWithIndex.collect {
-          case ((parameter, expression), index) if parameter.cType.isCallback => (index, s"_callback${index + 1}", expression)
-        }
-        else Vector.empty
-      callArguments = arguments.zipWithIndex.map { (argument, index) =>
-        callbackBindings.find(_._1 == index).map(_._2).getOrElse(argument)
+      closures = users.map { (callback, user) =>
+        val parameter = function.parameters(callback)
+        (userVariable(user), renderClosure(function, parameter, scalaIdentifier(parameter.name), shapes, functionParts, copyFunctions))
       }
       effectiveOwnership = function.resultOwnership.orElse(
         Option.when(function.name.endsWith("_alloc") || function.constructor)(Ownership.Give)
       )
       converted <- renderResult(function, effectiveOwnership,
-        s"${nativeLibrary(function.name, functionParts)}.${scalaIdentifier(function.name)}(${callArguments.mkString(", ")})", context, model)
+        s"${nativeLibrary(function.name, functionParts)}.${scalaIdentifier(function.name)}(${arguments.mkString(", ")})", context, model)
     yield
       val ordinaryMethodName =
         if !hasReceiver && owner.nonEmpty && isCompanionConstructor(function, owner.get) then "apply"
@@ -291,26 +533,81 @@ object ScalaRenderer:
       val parameterClauses = regularClause + contextClause
       val finalResultType = if persistent then s"CallbackRegistration[$resultType]" else resultType
       val signature = s"$methodName(${parameterTypes.mkString(",")})"
-      val callbackDoc = Option.when(persistent)("The returned registration retains native callback objects while it remains reachable.").toSeq
+      val callbackDoc = Option.when(persistent)("The returned registration keeps the callbacks registered while it remains reachable.").toSeq
       val docs = documentation(function, extra = callbackDoc)
       val declaration = if methodName == "toString" then "override def" else "def"
       val method =
         if persistent then
-          val bindings = callbackBindings.map((_, variable, expression) => s"    val $variable = $expression").mkString("\n")
-          val retained = callbackBindings.map(_._2).mkString("List(", ", ", ")")
+          val bindings = closures.map((variable, closure) => s"    val $variable = Callbacks.persistent($closure)").mkString("\n")
+          val retained = closures.map(_._1).mkString("List(", ", ", ")")
           s"$docs  $declaration $methodName$parameterClauses: $finalResultType =\n$bindings\n    CallbackRegistration($converted, $retained)\n"
-        else s"$docs  $declaration $methodName$parameterClauses: $finalResultType = $converted\n"
+        else
+          val body = closures.foldRight(converted) { case ((variable, closure), inner) =>
+            s"Callbacks.scoped($closure) { $variable => $inner }"
+          }
+          s"$docs  $declaration $methodName$parameterClauses: $finalResultType = $body\n"
       (signature, function.name, method)
 
   private def isContext(parameter: Parameter): Boolean =
     Model.objectType(parameter.cType).contains("isl_ctx")
 
-  private def renderArgument(
+  /**
+   * Pair every callback parameter with the `void *user` parameter that follows it.
+   *
+   * The user pointer carries the callback's registry key, so the Scala API hides it.
+   */
+  private def callbackUsers(function: FunctionDecl): Either[String, Vector[(Int, Int)]] =
+    sequence(function.parameters.zipWithIndex.collect {
+      case (parameter, index) if parameter.cType.isCallback =>
+        callbackSignature(parameter.cType).flatMap { _ =>
+          function.parameters.lift(index + 1).filter(next => isVoidPointer(next.cType))
+            .map(_ => index -> (index + 1))
+            .toRight(s"callback ${parameter.name} is not followed by its void *user argument")
+        }
+    })
+
+  /** A Scala function over raw arguments, registered for the callback's trampoline. */
+  private def renderClosure(
       function: FunctionDecl,
       parameter: Parameter,
       name: String,
-      model: IslModel,
-      callbackNames: Map[String, String],
+      shapes: Map[String, Shape],
+      functionParts: Map[String, Int],
+      copyFunctions: Map[String, FunctionDecl]
+  ): String =
+    val shape = shapes(parameter.cType.canonical)
+    val visible = parameter.cType.callbackParameters.dropRight(1)
+    val resultType = Model.objectType(parameter.cType.callbackResult.get)
+    // An object returned by an ISL callback is always __isl_give: ISL keeps the reference
+    // it receives, so hand it a copy while the Scala wrapper keeps its own.
+    val resultCopy = resultType.flatMap(copyFunctions.get)
+    // Every ISL callback returning a copyable object whose first argument has the same type
+    // takes that argument (map, map_descendant, at_each_domain): the wrapper must own it.
+    val takenByConvention =
+      if resultCopy.nonEmpty && visible.headOption.flatMap(Model.objectType) == resultType then Set(0) else Set.empty[Int]
+    val taken = CallbackOwnershipRules.takenArguments.getOrElse((function.name, parameter.name), Set.empty) ++ takenByConvention
+    val ownedBindings = visible.zipWithIndex.collect {
+      case (cType, index) if taken.contains(index) && Model.objectType(cType).nonEmpty =>
+        val variable = s"_ownedArg${index + 1}"
+        val objectType = Model.objectType(cType).get
+        (index, variable, s"val $variable = ${wrapObject(objectType, "owned", s"arg${index + 1}")}")
+    }
+    val convertedArguments = visible.zipWithIndex.map { (cType, index) =>
+      ownedBindings.find(_._1 == index).map(_._2).getOrElse(callbackArgument(cType, s"arg${index + 1}"))
+    }.mkString(", ")
+    val invocation = s"$name($convertedArguments)"
+    val convertedResult = resultCopy match
+      case Some(copy) => s"${nativeLibrary(copy.name, functionParts)}.${scalaIdentifier(copy.name)}($invocation.handle.pointer)"
+      case None => callbackResult(parameter.cType.callbackResult.get, invocation)
+    val body =
+      if ownedBindings.isEmpty then convertedResult
+      else s"{ ${ownedBindings.map(_._3).mkString("; ")}; $convertedResult }"
+    val parameters = shape.scalaParameters.zipWithIndex.map((tpe, index) => s"arg${index + 1}: $tpe").mkString(", ")
+    s"($parameters) => $body"
+
+  private def renderArgument(
+      parameter: Parameter,
+      name: String,
       functionParts: Map[String, Int],
       copyFunctions: Map[String, FunctionDecl]
   ): Either[String, String] =
@@ -321,27 +618,6 @@ object ScalaRenderer:
             .map(copy => s"${nativeLibrary(copy.name, functionParts)}.${scalaIdentifier(copy.name)}($name.handle.pointer)")
             .toRight(s"${parameter.name} is __isl_take but $objectType has no copy function")
           case _ => Right(s"$name.handle.pointer")
-      case None if parameter.cType.isCallback =>
-        val callbackName = callbackNames(parameter.cType.canonical)
-        val argumentTypes = parameter.cType.callbackParameters.map(t => rawType(t, Map.empty).getOrElse("Pointer"))
-        val taken = CallbackOwnershipRules.takenArguments.getOrElse((function.name, parameter.name), Set.empty)
-        val ownedBindings = parameter.cType.callbackParameters.zipWithIndex.collect {
-          case (cType, index) if taken.contains(index) && Model.objectType(cType).nonEmpty =>
-            val variable = s"_ownedArg${index + 1}"
-            val objectType = Model.objectType(cType).get
-            (index, variable, s"val $variable = ${wrapObject(objectType, "owned", s"arg${index + 1}")}")
-        }
-        val convertedArguments = parameter.cType.callbackParameters.zipWithIndex.map { (cType, index) =>
-          ownedBindings.find(_._1 == index).map(_._2).getOrElse(callbackArgument(cType, s"arg${index + 1}"))
-        }.mkString(", ")
-        val invocation = s"$name($convertedArguments)"
-        val convertedResult = callbackResult(parameter.cType.callbackResult.get, invocation)
-        val body =
-          if ownedBindings.isEmpty then convertedResult
-          else
-            val bindings = ownedBindings.map(_._3).mkString("; ")
-            s"{ $bindings; $convertedResult }"
-        Right(s"new native.$callbackName { def invoke(${argumentTypes.zipWithIndex.map((t, i) => s"arg${i + 1}: $t").mkString(", ")}): ${rawType(parameter.cType.callbackResult.get, Map.empty).getOrElse("Unit")} = $body }")
       case None =>
         publicCTypeName(parameter.cType) match
           case "isl_bool" => Right(s"if $name then 1 else 0")
@@ -422,13 +698,13 @@ object ScalaRenderer:
   private def publicResultType(
       function: FunctionDecl,
       model: IslModel,
-      callbackNames: Map[String, String]
+      shapes: Map[String, Shape]
   ): Either[String, String] =
     Model.objectType(function.result) match
       case Some(objectType) =>
         val name = scalaTypeName(objectType)
         Right(if OptionalObjectResults.names.contains(function.name) then s"Option[$name]" else name)
-      case None => publicType(function.result, model, callbackNames, isResult = true)
+      case None => publicType(function.result, model, shapes, isResult = true)
 
   private def callContext(
       function: FunctionDecl,
@@ -469,7 +745,7 @@ object ScalaRenderer:
   private def publicType(
       cType: CType,
       model: IslModel,
-      callbackNames: Map[String, String],
+      shapes: Map[String, Shape],
       isResult: Boolean,
       callbackBoundary: Boolean = false
   ): Either[String, String] =
@@ -477,11 +753,13 @@ object ScalaRenderer:
       case Some(objectType) => Right(scalaTypeName(objectType))
       case None if cType.isCallback =>
         for
-          result <- publicType(cType.callbackResult.get, model, callbackNames, isResult = true, callbackBoundary = true)
-          parameters <- sequence(cType.callbackParameters.map(publicType(_, model, callbackNames, isResult = false, callbackBoundary = true)))
+          result <- publicType(cType.callbackResult.get, model, shapes, isResult = true, callbackBoundary = true)
+          // The trailing void *user parameter carries the registry key; Scala closures need none.
+          parameters <- sequence(cType.callbackParameters.dropRight(1)
+            .map(publicType(_, model, shapes, isResult = false, callbackBoundary = true)))
         yield s"(${parameters.mkString(", ")}) => $result"
       case None if cType.isPointer && cType.pointee.exists(t => normalize(t.canonical) == "char") => Right("String")
-      case None if cType.isPointer => Right("Pointer")
+      case None if cType.isPointer => Right("Ptr")
       case None =>
         publicCTypeName(cType) match
           case "void" => Right("Unit")
@@ -549,14 +827,15 @@ object ScalaRenderer:
         function.name == "isl_access_info_alloc")
 
   private def nativeLibrary(functionName: String, functionParts: Map[String, Int]): String =
-    s"native.ISLLibrary.part${functionParts(functionName)}"
+    s"native.ISLLibrary${functionParts(functionName)}"
 
   private object CallbackOwnershipRules:
     // libclang's function-pointer type erases annotations on nested parameters.
     // Keep these source-reviewed exceptions explicit until the model reads tokens for nested declarators.
     val takenArguments: Map[(String, String), Set[Int]] = Map(
       ("isl_set_foreach_point", "fn") -> Set(0),
-      ("isl_union_set_foreach_point", "fn") -> Set(0)
+      ("isl_union_set_foreach_point", "fn") -> Set(0),
+      ("isl_ast_build_set_create_leaf", "fn") -> Set(0)
     )
 
   private object OptionalObjectResults:
@@ -604,6 +883,10 @@ object ScalaRenderer:
 
   private def normalize(value: String): String =
     value.replace("const ", "").replace("volatile ", "").replace("restrict ", "").trim
+
+  /** C integers narrower than `int`, which FFM and Scala Native would need to widen explicitly. */
+  private def narrowInteger(value: String): Boolean =
+    Set("char", "signed char", "unsigned char", "short", "short int", "unsigned short", "unsigned short int").contains(value)
 
   private def integer32(value: String): Boolean =
     Set("char", "signed char", "unsigned char", "short", "short int", "unsigned short", "unsigned short int",

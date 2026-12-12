@@ -1,12 +1,35 @@
 //| mill-version: 1.4.1-native
 
-import mill._, scalalib._
+import mill._, scalalib._, scalanativelib._
 import mill.util.VcsVersion
 import mill.scalalib.publish.{PomSettings, License, VersionControl, Developer}
 
 import os._
 
-object `package` extends ScalaModule with SonatypeCentralPublishModule {
+/** Publication settings shared by the JVM and Scala Native artifacts. */
+trait IslPublishModule extends SonatypeCentralPublishModule {
+  override def artifactName = "scalaisl"
+
+  override def pomSettings = PomSettings(
+    description = "*Experimental* Scala 3 bindings for ISL (Integer Set Library)",
+    organization = "io.github.papychacal",
+    url = "https://github.com/PapyChacal/ScalaISL",
+    licenses = Seq(License.MIT),
+    versionControl = VersionControl.github(owner = "papychacal", repo = "scalaisl"),
+    // TODO ?
+    developers = Seq(
+      Developer(
+        id="papychacal",
+        name = "Emilien Bauer",
+        url = "https://github.com/PapyChacal"
+      )
+    )
+  )
+
+  override def publishVersion: T[String] = VcsVersion.vcsState().format(untaggedSuffix = "-SNAPSHOT")
+}
+
+object `package` extends ScalaModule with IslPublishModule {
 
   object bindgen extends ScalaModule {
     override def scalaVersion = "3.9.0"
@@ -28,35 +51,17 @@ object `package` extends ScalaModule with SonatypeCentralPublishModule {
     }
   }
 
-  override def artifactName = "scalaisl"
-
-  override def pomSettings = PomSettings(
-    description = "*Experimental* Scala 3 bindings for ISL (Integer Set Library)",
-    organization = "io.github.papychacal",
-    url = "https://github.com/PapyChacal/ScalaISL",
-    licenses = Seq(License.MIT),
-    versionControl = VersionControl.github(owner = "papychacal", repo = "scalaisl"),
-    // TODO ?
-    developers = Seq(
-      Developer(
-        id="papychacal",
-        name = "Emilien Bauer",
-        url = "https://github.com/PapyChacal"
-      )
-    )
-  )
-
-  override def publishVersion: T[String] = VcsVersion.vcsState().format(untaggedSuffix = "-SNAPSHOT")
-  
   override def scalaVersion = "3.9.0"
 
   override def scalaDocOptions = Task {
     super.scalaDocOptions() ++ Seq("-snippet-compiler:compile")
   }
 
-  override def mvnDeps = Seq(
-    mvn"com.github.jnr:jnr-ffi:2.3.7"
-  )
+  /** Shared sources, then the JVM (FFM) raw layer. */
+  override def sources = Task.Sources("src", "src-jvm")
+
+  /** FFM calls are restricted methods; this silences the JDK's warnings when running tests. */
+  override def forkArgs = Seq("--enable-native-access=ALL-UNNAMED")
 
   val islVersion = "0.28"
   val islArchiveName = s"isl-$islVersion.tar.gz"
@@ -82,17 +87,19 @@ object `package` extends ScalaModule with SonatypeCentralPublishModule {
 
   def compileISL = Task {
     val configure_path = islSources().path / "configure"
-    if(os.proc(configure_path, "--prefix", Task.dest / "install", "--with-int=imath-32")
+    if(os.proc(configure_path, "--prefix", Task.dest / "install", "--with-int=imath-32", "--enable-portable-binary")
       .call(cwd = Task.dest, propagateEnv = true, stdout = os.Inherit, stderr = os.Inherit).exitCode != 0) {
       throw new Exception("Failed to configure ISL")
     }
-    if(os.proc("make", s"-j$numThreads", "install").call(cwd = Task.dest, propagateEnv = true, stdout = os.Inherit, stderr = os.Inherit).exitCode != 0) {
+    // ISL's configure appends flags tuned to the build machine (-march=<host>, -ffast-math)
+    // even when CFLAGS is set; overriding CFLAGS for make keeps the bundled library portable.
+    if(os.proc("make", s"-j$numThreads", "CFLAGS=-O2", "install").call(cwd = Task.dest, propagateEnv = true, stdout = os.Inherit, stderr = os.Inherit).exitCode != 0) {
       throw new Exception("Failed to build ISL")
     }
 
     PathRef(Task.dest)
   }
-  
+
   def nativeResources = Task {
     val libraries = os.list(compileISL().path / "install" / "lib").filter { path =>
       os.isFile(path) && path.last.matches("libisl\\.so\\.\\d+\\.\\d+\\.\\d+")
@@ -106,10 +113,66 @@ object `package` extends ScalaModule with SonatypeCentralPublishModule {
     Seq(PathRef(Task.dest))
   }
 
-  override def generatedSources = Task {
+  /**
+   * ISL's sources laid out for Scala Native, as a resource directory.
+   *
+   * Scala Native compiles every C file under `scala-native/` in a jar when the
+   * application is linked, so consumers need no ISL installation. The library's
+   * compilation units are the ones ISL's Makefile lists for the configured
+   * integer backend. ISL also has C files meant only to be `#include`d; since
+   * Scala Native would compile those on their own too, their copies are wrapped
+   * so that they are empty unless included. The configure-generated headers hold
+   * only checks common to POSIX systems with clang.
+   */
+  def islNativeSources = Task {
+    val source = islSources().path
+    val build = compileISL().path
+    val root = Task.dest / "scala-native"
+    val isl = root / "isl"
+
+    val units = os.proc("make", "-s", "-f", "Makefile", "-f", "-", "print-sources")
+      .call(cwd = build, stdin = "print-sources:\n\t@echo $(libisl_la_SOURCES)\n")
+      .out.text().split("\\s+").filter(_.endsWith(".c")).toSet
+    if (units.size < 50) throw new Exception(s"Unexpected ISL source list: $units")
+
+    def isC(path: os.Path) = os.isFile(path) && (path.ext == "c" || path.ext == "h")
+    val files = os.list(source).filter(isC) ++
+      Seq("include", "imath", "imath_wrap").flatMap(dir => os.walk(source / dir)).filter(isC)
+    for (file <- files) {
+      val relative = file.relativeTo(source).toString
+      val target = isl / os.SubPath(relative)
+      if (file.ext == "c" && !units.contains(relative))
+        os.write(target, "#if __INCLUDE_LEVEL__ /* ScalaISL: compiled only where included */\n" +
+          os.read(file) + "\n#endif\n", createFolders = true)
+      else os.copy(file, target, createFolders = true)
+    }
+    val missing = units.filterNot(unit => os.exists(isl / os.SubPath(unit)))
+    if (missing.nonEmpty) throw new Exception(s"ISL compilation units not found: $missing")
+
+    os.copy(build / "isl_config.h", isl / "isl_config.h")
+    os.copy(build / "gitversion.h", isl / "gitversion.h")
+    os.copy(build / "include" / "isl" / "stdint.h", isl / "include" / "isl" / "stdint.h")
+    os.copy(source / "LICENSE", isl / "LICENSE")
+    os.write(
+      root / "scala-native.properties",
+      """project.organization = io.github.papychacal
+        |project.name = scalaisl
+        |preprocessor.defines = HAVE_CONFIG_H
+        |compile.include.paths = isl, isl/include, isl/imath_wrap
+        |compile.c.options = -std=gnu99, -w
+        |""".stripMargin
+    )
+    PathRef(Task.dest)
+  }
+
+  /**
+   * Generated bindings: `shared` (public API), `jvm` and `native` (raw layers),
+   * and `jvm-resources` (GraalVM Native Image metadata).
+   */
+  def bindings = Task {
     val islSourceDir = islSources().path
     val islOutput = compileISL().path
-    val output = Task.dest / "scala"
+    val output = Task.dest
     val classpath = bindgen.runClasspath().map(_.path).mkString(java.io.File.pathSeparator)
     val clangResourceInclude = os.Path(
       os.proc("clang", "-print-resource-dir").call(cwd = moduleDir).out.text().trim,
@@ -127,16 +190,90 @@ object `package` extends ScalaModule with SonatypeCentralPublishModule {
     if(command.call(cwd = moduleDir, stdout = os.Inherit, stderr = os.Inherit).exitCode != 0) {
       throw new Exception("Failed to generate ISL bindings")
     }
-    super.generatedSources() :+ PathRef(output)
+    PathRef(output)
+  }
+
+  override def generatedSources = Task {
+    super.generatedSources() ++ Seq(PathRef(bindings().path / "shared"), PathRef(bindings().path / "jvm"))
   }
 
   def resources = Task {
-    super.resources() ++ nativeResources()
+    super.resources() ++ nativeResources() ++ Seq(PathRef(bindings().path / "jvm-resources"))
   }
 
+  def munit = mvn"org.scalameta::munit::1.3.6"
+
   object test extends ScalaTests with TestModule.Munit {
-    override def mvnDeps = Seq(
-      mvn"org.scalameta::munit:1.3.6"
+    override def mvnDeps = super.mvnDeps() ++ Seq(
+      build.munit
     )
+    override def forkArgs = build.forkArgs()
+  }
+
+  /** The same library for Scala Native: shared sources, the `@extern` raw layer, and ISL's C sources. */
+  object native extends ScalaNativeModule with IslPublishModule {
+    override def scalaVersion = build.scalaVersion()
+    override def scalaNativeVersion = "0.5.13"
+
+    override def sources = Task.Sources(moduleDir / os.up / "src", moduleDir / os.up / "src-native")
+
+    override def generatedSources = Task {
+      super.generatedSources() ++ Seq(PathRef(bindings().path / "shared"), PathRef(bindings().path / "native"))
+    }
+
+    /** ISL itself, compiled from source when an application is linked. */
+    override def resources = Task {
+      super.resources() ++ Seq(islNativeSources())
+    }
+
+    object test extends ScalaNativeTests with TestModule.Munit {
+      override def sources = Task.Sources(moduleDir / os.up / os.up / "test" / "src")
+      override def mvnDeps = super.mvnDeps() ++ Seq(
+        build.munit
+      )
+    }
+  }
+
+  /**
+   * Runs the JVM test suites as a GraalVM native executable: `./mill graal.nativeRun`.
+   *
+   * Metadata for the test framework comes from the tracing agent. Everything the
+   * agent records about ScalaISL's native calls is dropped, so the image relies on
+   * the metadata ScalaISL ships in its jar, as a consumer's image would.
+   */
+  object graal extends ScalaModule with NativeImageModule {
+    override def scalaVersion = build.scalaVersion()
+    override def jvmVersion = "graalvm-community:25"
+    override def moduleDeps = Seq(build.test)
+    override def mainClass = Some("com.github.papychacal.isl.NativeImageTests")
+    override def forkArgs = build.forkArgs()
+
+    def agentMetadata = Task {
+      val output = Task.dest / "metadata"
+      val javaBin = javaHome().map(_.path / "bin" / "java").getOrElse(throw new Exception("GraalVM home not found"))
+      os.proc(
+        javaBin, "--enable-native-access=ALL-UNNAMED",
+        s"-agentlib:native-image-agent=config-output-dir=$output",
+        "-cp", runClasspath().map(_.path).mkString(java.io.File.pathSeparator),
+        finalMainClass()
+      ).call(stdout = os.Inherit, stderr = os.Inherit)
+
+      val metadataFile = output / "reachability-metadata.json"
+      val metadata = ujson.read(os.read(metadataFile))
+      metadata.obj.remove("foreign")
+      for (reflection <- metadata.obj.get("reflection"))
+        metadata("reflection") = reflection.arr.filterNot(_.obj.get("type").exists(_.str.startsWith("com.github.papychacal.isl.unsafe.")))
+      for (resources <- metadata.obj.get("resources"))
+        metadata("resources") = resources.arr.filterNot(_.obj.get("glob").exists(_.str.startsWith("native/")))
+      os.write.over(metadataFile, ujson.write(metadata, indent = 2))
+      PathRef(output)
+    }
+
+    override def nativeImageOptions = Task {
+      Seq(
+        "--enable-native-access=ALL-UNNAMED",
+        s"-H:ConfigurationFileDirectories=${agentMetadata().path}"
+      )
+    }
   }
 }

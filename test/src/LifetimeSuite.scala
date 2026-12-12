@@ -1,11 +1,6 @@
 package com.github.papychacal.isl
 
 class LifetimeSuite extends IslSuite:
-  private def collectGarbage(): Unit =
-    for _ <- 1 to 3 do
-      System.gc()
-      Thread.sleep(20)
-
   islTest("many short-lived values survive garbage collection") {
     var total = 0L
     for i <- 0 until 2000 do
@@ -46,9 +41,12 @@ class LifetimeSuite extends IslSuite:
       NativeHandle.owned(null, _ => releasedOn.add(Thread.currentThread))
       ()
     drop()
-    awaitQueued(1)
-    assert(releasedOn.isEmpty, "release ran before any ISL call")
-    Set("{ [i] : 0 <= i < 2 }").isEmpty
+    eventually(
+      !releasedOn.isEmpty, {
+        assert(releasedOn.isEmpty, "release ran outside an ISL call")
+        Set("{ [i] : 0 <= i < 2 }").isEmpty
+      }
+    )
     assertEquals(releasedOn.peek(), Thread.currentThread)
   }
 
@@ -60,7 +58,7 @@ class LifetimeSuite extends IslSuite:
   }
 
   islTest("persistent callbacks are reachable through their registration") {
-    val registration = AstBuild.apply.setBeforeEachMark((_, _, _) => IslStat.Ok, null)
+    val registration = AstBuild.apply.setBeforeEachMark((_, _) => IslStat.Ok)
     collectGarbage()
     assert(registration.value != null)
   }

@@ -32,10 +32,7 @@ import com.github.papychacal.isl.*
 given Ctx = Ctx()
 val set = Set("{ [i] : 0 <= i < 3 }")
 
-val completed: Unit = set.foreachPoint(
-  (_, _) => IslStat.Ok,
-  null
-)
+val completed: Unit = set.foreachPoint(_ => IslStat.Ok)
 ```
 
 The callback returns `IslStat` so it can choose between `Ok` and `Error`. The
@@ -96,8 +93,21 @@ operation invoking them.
 
 ```scala
 import com.github.papychacal.isl.*
-import jnr.ffi.Pointer
 
-val keep: (Set, Pointer) => IslBool = (_, _) => IslBool.True
-val visit: (Point, Pointer) => IslStat = (_, _) => IslStat.Ok
+val keep: Set => IslBool = _ => IslBool.True
+val visit: Point => IslStat = _ => IslStat.Ok
+```
+
+An exception thrown by a callback also stops the operation. ISL receives its
+error value, and the operation rethrows the exception itself rather than an
+`IslError`.
+
+```scala
+import com.github.papychacal.isl.*
+
+given Ctx = Ctx()
+
+val stopped: Either[Throwable, Unit] =
+  try Right(Set("{ [i] : 0 <= i < 3 }").foreachPoint(_ => throw IllegalStateException("stop")))
+  catch case failure: IllegalStateException => Left(failure)
 ```

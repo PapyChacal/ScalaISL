@@ -1,9 +1,9 @@
 package com.github.papychacal.isl
 
 import java.lang.ref.Cleaner
-import java.util.concurrent.ConcurrentLinkedQueue
-import jnr.ffi.Pointer
-import com.github.papychacal.isl.unsafe.RuntimeLibrary
+import java.util.concurrent.{ConcurrentHashMap, ConcurrentLinkedQueue}
+import java.util.concurrent.atomic.AtomicLong
+import com.github.papychacal.isl.unsafe.{Pointers, Ptr, RuntimeLibrary}
 
 /** Native `isl_bool`, retained for callbacks that need to report failure to C. */
 enum IslBool(val nativeValue: Int):
@@ -62,9 +62,9 @@ private[isl] object NativeCall:
   private val ErrorNone = 0
   private val OnErrorContinue = 1
 
-  def allocateContext(nativeSymbol: String)(call: => Pointer): Pointer =
+  def allocateContext(nativeSymbol: String)(call: => Ptr): Ptr =
     val pointer = call
-    if pointer == null then
+    if Pointers.isNull(pointer) then
       throw new IslError(
         IslErrorKind.MissingNativeDiagnostic,
         Some("ISL could not allocate a context"),
@@ -72,14 +72,14 @@ private[isl] object NativeCall:
         None,
         nativeSymbol
       )
-    val status = RuntimeLibrary.instance.isl_options_set_on_error(pointer, OnErrorContinue)
+    val status = RuntimeLibrary.isl_options_set_on_error(pointer, OnErrorContinue)
     if status < 0 then throw takeError(pointer, "isl_options_set_on_error")
-    RuntimeLibrary.instance.isl_ctx_reset_error(pointer)
+    RuntimeLibrary.isl_ctx_reset_error(pointer)
     pointer
 
-  def contextPointer(nativeSymbol: String)(call: => Pointer): Pointer =
+  def contextPointer(nativeSymbol: String)(call: => Ptr): Ptr =
     val pointer = call
-    if pointer != null then pointer
+    if !Pointers.isNull(pointer) then pointer
     else
       throw new IslError(
         IslErrorKind.MissingNativeDiagnostic,
@@ -89,84 +89,90 @@ private[isl] object NativeCall:
         nativeSymbol
       )
 
-  def requiredPointer(context: Pointer, nativeSymbol: String)(call: => Pointer): Pointer =
+  def requiredPointer(context: Ptr, nativeSymbol: String)(call: => Ptr): Ptr =
     prepare(context)
-    val pointer = call
-    if pointer != null then pointer
+    val pointer = completed(call)
+    if !Pointers.isNull(pointer) then pointer
     else throw errorOrMissingDiagnostic(context, nativeSymbol)
 
-  def optionalPointer(context: Pointer, nativeSymbol: String)(call: => Pointer): Option[Pointer] =
+  def optionalPointer(context: Ptr, nativeSymbol: String)(call: => Ptr): Option[Ptr] =
     prepare(context)
-    val pointer = call
-    if pointer != null then Some(pointer)
-    else if RuntimeLibrary.instance.isl_ctx_last_error(context) == ErrorNone then None
+    val pointer = completed(call)
+    if !Pointers.isNull(pointer) then Some(pointer)
+    else if RuntimeLibrary.isl_ctx_last_error(context) == ErrorNone then None
     else throw takeError(context, nativeSymbol)
 
-  def boolean(context: Pointer, nativeSymbol: String)(call: => Int): Boolean =
+  def boolean(context: Ptr, nativeSymbol: String)(call: => Int): Boolean =
     prepare(context)
-    decodeBoolean(call, Some(context), nativeSymbol)
+    decodeBoolean(completed(call), Some(context), nativeSymbol)
 
   def boolean(nativeSymbol: String)(call: => Int): Boolean =
-    decodeBoolean(call, None, nativeSymbol)
+    decodeBoolean(completed(call), None, nativeSymbol)
 
-  def status(context: Pointer, nativeSymbol: String)(call: => Int): Unit =
+  def status(context: Ptr, nativeSymbol: String)(call: => Int): Unit =
     prepare(context)
-    decodeStatus(call, Some(context), nativeSymbol)
+    decodeStatus(completed(call), Some(context), nativeSymbol)
 
   def status(nativeSymbol: String)(call: => Int): Unit =
-    decodeStatus(call, None, nativeSymbol)
+    decodeStatus(completed(call), None, nativeSymbol)
 
-  def size(context: Pointer, nativeSymbol: String)(call: => Int): Int =
+  def size(context: Ptr, nativeSymbol: String)(call: => Int): Int =
     prepare(context)
-    decodeSize(call, Some(context), nativeSymbol)
+    decodeSize(completed(call), Some(context), nativeSymbol)
 
   def size(nativeSymbol: String)(call: => Int): Int =
-    decodeSize(call, None, nativeSymbol)
+    decodeSize(completed(call), None, nativeSymbol)
 
-  def enumValue(context: Pointer, nativeSymbol: String, errorValue: Long)(call: => Int): Int =
+  def enumValue(context: Ptr, nativeSymbol: String, errorValue: Long)(call: => Int): Int =
     prepare(context)
-    decodeEnum(call, errorValue, Some(context), nativeSymbol)
+    decodeEnum(completed(call), errorValue, Some(context), nativeSymbol)
 
   def enumValue(nativeSymbol: String, errorValue: Long)(call: => Int): Int =
-    decodeEnum(call, errorValue, None, nativeSymbol)
+    decodeEnum(completed(call), errorValue, None, nativeSymbol)
 
-  private def decodeBoolean(value: Int, context: Option[Pointer], nativeSymbol: String): Boolean = value match
+  private def decodeBoolean(value: Int, context: Option[Ptr], nativeSymbol: String): Boolean = value match
     case 0 => false
     case 1 => true
     case -1 => fail(context, nativeSymbol)
     case other => throw IllegalArgumentException(s"invalid isl_bool ABI value: $other")
 
-  private def decodeStatus(value: Int, context: Option[Pointer], nativeSymbol: String): Unit = value match
+  private def decodeStatus(value: Int, context: Option[Ptr], nativeSymbol: String): Unit = value match
     case 0 => ()
     case -1 => fail(context, nativeSymbol)
     case other => throw IllegalArgumentException(s"invalid isl_stat ABI value: $other")
 
-  private def decodeSize(value: Int, context: Option[Pointer], nativeSymbol: String): Int =
+  private def decodeSize(value: Int, context: Option[Ptr], nativeSymbol: String): Int =
     if value >= 0 then value
     else if value == -1 then fail(context, nativeSymbol)
     else throw IllegalArgumentException(s"invalid isl_size ABI value: $value")
 
-  private def decodeEnum(value: Int, errorValue: Long, context: Option[Pointer], nativeSymbol: String): Int =
+  private def decodeEnum(value: Int, errorValue: Long, context: Option[Ptr], nativeSymbol: String): Int =
     if value == errorValue then fail(context, nativeSymbol) else value
 
-  private def fail(context: Option[Pointer], nativeSymbol: String): Nothing =
+  private def fail(context: Option[Ptr], nativeSymbol: String): Nothing =
     throw context.fold(
       new IslError(IslErrorKind.MissingNativeDiagnostic, None, None, None, nativeSymbol)
     )(errorOrMissingDiagnostic(_, nativeSymbol))
 
-  private def prepare(context: Pointer): Unit =
-    // A fresh error state lets a null or sentinel result be classified reliably.
-    if context == null then throw IllegalStateException("native object has no ISL context")
-    NativeHandle.releaseUnreachable()
-    RuntimeLibrary.instance.isl_ctx_reset_error(context)
+  /** A failure raised inside a callback takes precedence over the result it caused. */
+  private inline def completed[A](inline call: A): A =
+    val result = call
+    Callbacks.rethrowPending()
+    result
 
-  private def errorOrMissingDiagnostic(context: Pointer, nativeSymbol: String): IslError =
-    if RuntimeLibrary.instance.isl_ctx_last_error(context) == ErrorNone then
+  private def prepare(context: Ptr): Unit =
+    // A fresh error state lets a null or sentinel result be classified reliably.
+    if Pointers.isNull(context) then throw IllegalStateException("native object has no ISL context")
+    NativeHandle.releaseUnreachable()
+    RuntimeLibrary.isl_ctx_reset_error(context)
+
+  private def errorOrMissingDiagnostic(context: Ptr, nativeSymbol: String): IslError =
+    if RuntimeLibrary.isl_ctx_last_error(context) == ErrorNone then
       new IslError(IslErrorKind.MissingNativeDiagnostic, None, None, None, nativeSymbol)
     else takeError(context, nativeSymbol)
 
-  private def takeError(context: Pointer, nativeSymbol: String): IslError =
-    val library = RuntimeLibrary.instance
+  private def takeError(context: Ptr, nativeSymbol: String): IslError =
+    val library = RuntimeLibrary
     val code = library.isl_ctx_last_error(context)
     val message = Option(library.isl_ctx_last_error_msg(context))
     val file = Option(library.isl_ctx_last_error_file(context))
@@ -191,10 +197,10 @@ private[isl] object NativeCall:
     case _ => IslErrorKind.MissingNativeDiagnostic
 
 /** Keeps a native pointer reachable for at least as long as its Scala wrapper. */
-private[isl] final class NativeHandle private (val pointer: Pointer)
+private[isl] final class NativeHandle private (val pointer: Ptr)
 
 private[isl] object NativeHandle:
-  private val cleaner = Cleaner.create()
+  private[isl] val cleaner = Cleaner.create()
 
   /**
    * Releases of unreachable wrappers, run later by a thread using ISL.
@@ -206,7 +212,7 @@ private[isl] object NativeHandle:
   private val unreachable = ConcurrentLinkedQueue[Runnable]()
 
   /** Arrange best-effort release once the wrapper becomes unreachable. */
-  def owned(pointer: Pointer, release: Pointer => Unit): NativeHandle =
+  def owned(pointer: Ptr, release: Ptr => Unit): NativeHandle =
     val handle = NativeHandle(pointer)
     cleaner.register(handle, () => unreachable.add(() => release(pointer)))
     handle
@@ -222,7 +228,7 @@ private[isl] object NativeHandle:
   def pendingReleases: Int = unreachable.size
 
   /** Keep the pointer without taking responsibility for releasing it. */
-  def borrowed(pointer: Pointer): NativeHandle = NativeHandle(pointer)
+  def borrowed(pointer: Ptr): NativeHandle = NativeHandle(pointer)
 
 /** Result of installing a persistent callback; keep it reachable while the callback is active. */
 final class CallbackRegistration[+A] private[isl] (
@@ -233,3 +239,71 @@ final class CallbackRegistration[+A] private[isl] (
 private[isl] object CallbackRegistration:
   def apply[A](value: A, retained: List[AnyRef]): CallbackRegistration[A] =
     new CallbackRegistration(value, retained)
+
+/**
+ * Routes native callbacks to Scala functions through ISL's `void *user` argument.
+ *
+ * Native code calls one fixed trampoline per callback signature; the user pointer
+ * it receives is a registry key, never a real address. Scala Native requires this
+ * because its C function pointers cannot capture state, and GraalVM Native Image
+ * then needs only one upcall per signature.
+ *
+ * An exception thrown by a Scala callback must not unwind through C frames. The
+ * trampoline records it and returns ISL's error value; the native call then
+ * rethrows it on the calling thread.
+ */
+private[isl] object Callbacks:
+  private val functions = ConcurrentHashMap[java.lang.Long, AnyRef]()
+  private val nextKey = AtomicLong(1L)
+  private val pending = ThreadLocal[Throwable]()
+
+  /** Keeps a persistent callback registered while this object is reachable. */
+  final class Persistent private[Callbacks] (val user: Ptr)
+
+  private def register(function: AnyRef): Long =
+    val key = nextKey.getAndIncrement()
+    functions.put(key, function)
+    key
+
+  /** Run `call` with `function` reachable through the user pointer passed to it. */
+  def scoped[A](function: AnyRef)(call: Ptr => A): A =
+    val key = register(function)
+    try
+      val result = call(Pointers.fromAddress(key))
+      rethrowPending()
+      result
+    finally functions.remove(key)
+
+  /** Register `function` until the returned handle becomes unreachable. */
+  def persistent(function: AnyRef): Persistent =
+    val key = register(function)
+    val handle = Persistent(Pointers.fromAddress(key))
+    NativeHandle.cleaner.register(handle, () => { functions.remove(key); () })
+    handle
+
+  /** The function registered under `user`; called by trampolines. */
+  def lookup[F](user: Ptr): F =
+    val function = functions.get(Pointers.address(user))
+    if function == null then
+      throw IllegalStateException("ISL invoked a callback whose registration is no longer reachable")
+    function.asInstanceOf[F]
+
+  /** Evaluate a callback body, turning a Scala exception into `errorValue`; called by trampolines. */
+  def guard[R](errorValue: R)(body: => R): R =
+    try body
+    catch
+      case failure: Throwable =>
+        record(failure)
+        errorValue
+
+  private def record(failure: Throwable): Unit =
+    val previous = pending.get()
+    if previous == null then pending.set(failure)
+    else if previous ne failure then previous.addSuppressed(failure)
+
+  /** Rethrow, once, an exception recorded by a callback on this thread. */
+  def rethrowPending(): Unit =
+    val failure = pending.get()
+    if failure != null then
+      pending.remove()
+      throw failure

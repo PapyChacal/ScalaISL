@@ -9,7 +9,8 @@ to thread through every expression.
 
 ## Values are cleaned up automatically
 
-Values register a JVM cleaner. When a wrapper is no longer reachable, its
+Values register a cleaner (`java.lang.ref.Cleaner`, on the JVM and on Scala
+Native). When a wrapper is no longer reachable, its
 resources become eligible for release; the next ScalaISL call releases them on
 the calling thread. Cleanup is best-effort rather than prompt, so applications
 should still avoid retaining large graphs unnecessarily.
@@ -56,7 +57,9 @@ val baseStillWorks: Boolean = base.isBounded
 
 Traversal callbacks remain reachable for the duration of the operation. They
 return `IslStat` or `IslBool` when the callback itself needs to signal success,
-failure, or a Boolean decision.
+failure, or a Boolean decision. Callbacks are ordinary Scala closures: ISL's
+`void *user` argument is used internally to find them, so it does not appear in
+the Scala API.
 
 ```scala
 import com.github.papychacal.isl.*
@@ -65,19 +68,19 @@ given Ctx = Ctx()
 val set = Set("{ [i] : 0 <= i < 3 }")
 
 var visited = 0
-set.foreachPoint(
-  (_, _) =>
-    visited += 1
-    IslStat.Ok,
-  null
-)
+set.foreachPoint { _ =>
+  visited += 1
+  IslStat.Ok
+}
 ```
 
 ## Persistent callbacks return a registration
 
 Long-lived callbacks return a `CallbackRegistration`. Keep the registration
 reachable for as long as the configured value may invoke that callback. The
-configured value is in `registration.value`.
+configured value is in `registration.value`. If ISL invokes a callback whose
+registration has been collected, the invocation reports an error to ISL instead
+of running the callback.
 
 ```scala
 import com.github.papychacal.isl.*
@@ -86,10 +89,7 @@ given Ctx = Ctx()
 val build = AstBuild.apply
 
 val registration: CallbackRegistration[AstBuild] =
-  build.setBeforeEachMark(
-    (_, _, _) => IslStat.Ok,
-    null
-  )
+  build.setBeforeEachMark((_, _) => IslStat.Ok)
 
 val configuredBuild: AstBuild = registration.value
 ```
