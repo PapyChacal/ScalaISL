@@ -1,0 +1,8 @@
+=head1 Fixture manual
+
+	int isl_shape_round_get_radius(__isl_keep isl_shape *shape);
+	int isl_shape_get_radius(__isl_keep isl_shape *shape);
+
+C<isl_shape_get_radius> is an alternative
+name for C<isl_shape_round_get_radius>.
+C<isl_shape_get_poly_n_side> is an alternative name for C<isl_shape_poly_get_n_side>.

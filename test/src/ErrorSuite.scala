@@ -16,19 +16,6 @@ class ErrorSuite extends IslSuite:
     assertEquals(set.countVal.numSi, 3L)
   }
 
-  islTest("a callback returning Error stops traversal and throws") {
-    var visited = 0
-    val error = intercept[IslError](
-      Set("{ [i] : 0 <= i < 10 }").foreachPoint { _ =>
-        visited += 1
-        IslStat.Error
-      }
-    )
-    assertEquals(visited, 1)
-    assertEquals(error.nativeSymbol, "isl_set_foreach_point")
-    assertEquals(error.kind, IslErrorKind.MissingNativeDiagnostic)
-  }
-
   islTest("an exception thrown by a callback stops traversal and reaches the caller") {
     val failure = RuntimeException("stop")
     var visited = 0
@@ -44,6 +31,6 @@ class ErrorSuite extends IslSuite:
   }
 
   islTest("absent optional results are None, not errors") {
-    val node = AstNode(AstExpr.fromVal(Val(1)))
+    val node = AstNodeUser(AstExpr.fromVal(Val(1)))
     assertEquals(node.annotation, None)
   }

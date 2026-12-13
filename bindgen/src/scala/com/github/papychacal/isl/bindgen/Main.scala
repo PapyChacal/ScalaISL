@@ -18,7 +18,9 @@ object Main:
     System.err.println("extracting implementation documentation")
     val documentation = SourceDocumentation.enrich(extracted, root, islSource, includes)
     System.err.println("rendering Scala sources")
-    val rendered = ScalaRenderer.render(documentation.model)
+    val aliases = IslManual.aliases(islSource.resolve("doc/user.pod"))
+    if aliases.isEmpty then System.err.println("warning: no alternative names found in doc/user.pod")
+    val rendered = ScalaRenderer.render(documentation.model.copy(aliases = aliases))
     val parseDiagnostics = extracted.diagnostics.filter(_.severity >= 3).map(d => s"clang: ${d.message}")
     val result = rendered.copy(diagnostics =
       (rendered.diagnostics ++ documentation.ambiguities ++ parseDiagnostics ++

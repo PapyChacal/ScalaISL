@@ -17,6 +17,30 @@ class LifetimeSuite extends IslSuite:
     assertEquals(retained.map(coordinate(_, 0)).sorted, (0L until 50L).toList)
   }
 
+  islTest("callback arguments ISL keeps can be retained after their owner is released") {
+    // `everySet` passes each set as __isl_keep: the union set still owns it. The closure receives its own reference.
+    def retain(): List[Set] =
+      val kept = scala.collection.mutable.ListBuffer.empty[Set]
+      UnionSet("{ A[i] : 0 <= i < 3; B[j] : 0 <= j < 2 }").everySet { set => kept += set; true }
+      kept.toList
+    val kept = retain()
+    // Release the union set: only the retained references keep its sets alive.
+    collectGarbage()
+    Set("{ [i] : 0 <= i < 2 }").isEmpty
+    collectGarbage()
+    assertEquals(kept.map(_.toString).sorted, List("{ A[i] : 0 <= i <= 2 }", "{ B[j] : 0 <= j <= 1 }"))
+  }
+
+  islTest("callback arguments ISL hands over are released once unreachable") {
+    // `foreachBasicSet` passes each basic set as __isl_take: its wrapper owns it and releases it.
+    val set = Set("{ [i] : 0 <= i < 3 or 10 <= i < 13 or 20 <= i < 23 }")
+    collectGarbage()
+    set.isEmpty // runs queued releases
+    set.foreachBasicSet(_ => ())
+    awaitQueued(3)
+    assertEquals(set.nBasicSet, 3)
+  }
+
   test("values outlive the Ctx wrapper that created them") {
     def build(): Set =
       given Ctx = Ctx()
@@ -58,7 +82,7 @@ class LifetimeSuite extends IslSuite:
   }
 
   islTest("persistent callbacks are reachable through their registration") {
-    val registration = AstBuild.apply.setBeforeEachMark((_, _) => IslStat.Ok)
+    val registration = AstBuild().setBeforeEachMark((_, _) => ())
     collectGarbage()
     assert(registration.value != null)
   }

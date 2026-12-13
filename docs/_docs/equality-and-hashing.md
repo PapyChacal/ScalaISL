@@ -25,7 +25,9 @@ val sameValue: Boolean = compact.isEqual(split)
 ## JVM equality remains reference equality
 
 Scala `==` and `equals` currently use wrapper identity. Use `isEqual` when
-asking whether two values describe the same mathematical object.
+asking whether two values describe the same mathematical object. Lists are
+Scala sequences but keep identity too: `Seq`'s elementwise equality would
+compare their elements by identity anyway.
 
 ```scala
 import com.github.papychacal.isl.*

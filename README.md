@@ -15,6 +15,7 @@ This project is in an **experimental state**, is **not intended for serious or p
   calling ISL; contexts are never released. Use ScalaISL from one thread at a time.
 - Generated Scaladoc recovered from ISL headers and implementation files.
 - Callbacks as plain Scala closures; an exception thrown by a callback is rethrown by the ISL call.
+- ISL lists as Scala `IndexedSeq`s; Scala collections convert to ISL lists.
 - A Scala 3/libclang binding generator.
 - One public API on three platforms: the JVM, GraalVM Native Image, and Scala Native.
 
@@ -50,10 +51,6 @@ This project is in an **experimental state**, is **not intended for serious or p
 - Callbacks need ISL's `void *user` argument to reach their Scala closure.
   Functions whose callback has none, such as `isl_id_set_free_user`, are
   reported in the generation report and absent from the Scala API.
-- Objects that ISL transfers to a traversal callback (for example the elements
-  passed by `ValList.foreach`) are wrapped as borrowed, so they leak rather than
-  being released. libclang does not expose ownership annotations on callback
-  parameters; the exceptions handled so far are listed in the generator README.
 
 ### Equality and hashing
 
@@ -69,8 +66,8 @@ the Scaladoc site is built. The [test suite](test/src/) checks the runtime
 behaviour.
 
 The public API reports failures as `IslError`. Predicates return `Boolean`,
-status operations return `Unit`, and sizes return `Int`. Callback APIs use
-`IslBool` and `IslStat` when a callback needs to report a result or failure.
+status operations return `Unit`, and sizes return `Int`. Callbacks return
+`Unit` or `Boolean` and report failure by throwing.
 Only documented optional answers return `Option`.
 
 ## How to

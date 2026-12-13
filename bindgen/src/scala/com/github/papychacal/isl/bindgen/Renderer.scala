@@ -373,22 +373,85 @@ object ScalaRenderer:
       Model.objectType(function.parameters.head.cType).map(_ -> function)
     }.toMap
 
-    val enums = model.enums.filterNot(e => Set("isl_bool", "isl_stat").contains(e.name))
-      .filter(_.values.nonEmpty).map(renderEnum).mkString("\n")
+    diagnostics ++= callbackOwnershipDiagnostics(functions, copyFunctions)
+    val lists = listTypes(objectTypes, functions, copyFunctions, freeFunctions, contextGetters)
 
-    val classes = objectTypes.map { objectType =>
-      val className = scalaTypeName(objectType)
-      val instanceCandidates = functions.filter(f => f.parameters.headOption.flatMap(p => Model.objectType(p.cType)).contains(objectType))
+    val enums = model.enums.filterNot(e => Set("isl_bool", "isl_stat").contains(e.name))
+      .filter(_.values.nonEmpty).map(renderEnum(_, diagnostics)).mkString("\n")
+
+    val (conversionsTo, conversions) = renderConversions(model, objectTypes, functions, functionParts, copyFunctions, contextGetters, diagnostics)
+    val hierarchy = Hierarchy(model.subclassFamilies.filter(f => objectTypes.contains(f.root)), functions, model.aliases)
+    def receiverType(function: FunctionDecl) = function.parameters.headOption.flatMap(p => Model.objectType(p.cType))
+    // Classes are listed root first, so a subclass sees every method its superclasses define.
+    val classNames = objectTypes.flatMap(objectType => objectType +: hierarchy.descendants(objectType))
+    def omitSuperseded(root: String, function: FunctionDecl): Boolean =
+      val replacement = hierarchy.supersededBy(root, function)
+      replacement.foreach { by =>
+        diagnostics += s"omitted ${function.name}: ISL's manual calls it an alternative name for ${by.name}, " +
+          s"which belongs to ${scalaTypeName(hierarchy.owningClass(root, by))}"
+      }
+      replacement.nonEmpty
+    val inheritedSignatures = mutable.Map.empty[String, Set[String]]
+    val methodsByClass = classNames.map { cls =>
+      val root = hierarchy.rootOf(cls)
+      def owned(function: FunctionDecl) = hierarchy.owningClass(root, function) == cls
+      val instanceCandidates = functions.filter(f => receiverType(f).contains(root) && owned(f))
         .filterNot(f => f.name.endsWith("_free") || f.name.endsWith("_copy"))
-      val instanceMethods = renderPublicMethods(instanceCandidates, Some(objectType), hasReceiver = true, model, shapes, functionParts, copyFunctions, contextGetters, diagnostics)
-      val companionCandidates = functions.filter(f => Model.objectType(f.result).contains(objectType))
-        .filterNot(f => f.parameters.headOption.flatMap(p => Model.objectType(p.cType)).contains(objectType))
-      val companionMethods = renderPublicMethods(companionCandidates, Some(objectType), hasReceiver = false, model, shapes, functionParts, copyFunctions, contextGetters, diagnostics)
-      val free = freeFunctions.get(objectType).filterNot(_ => NeverReleased.contains(objectType))
+        .filterNot(omitSuperseded(root, _))
+        .filterNot(f => lists.contains(cls) && ListType.ReplacedBySeq.exists(suffix => f.name == s"${cls}_$suffix"))
+      val inherited = hierarchy.parentOf.get(cls).fold(Set.empty[String])(inheritedSignatures)
+      val listNames = lists.get(cls).fold(Map.empty[String, String])(list => Map(list.size.name -> "length"))
+      val instanceMethods = renderPublicMethodList(instanceCandidates, Some(cls), hasReceiver = true, model, shapes, functionParts,
+        copyFunctions, contextGetters, diagnostics, inherited = inherited, methodNames = hierarchy.methodNames ++ listNames)
+        .map(method => if lists.contains(cls) && ListType.Overrides.contains(method.signature) then method.copy(code =
+          method.code.replace(s"  def ${method.name}", s"  override def ${method.name}")) else method)
+      inheritedSignatures(cls) = inherited ++ instanceMethods.map(_.signature)
+      val companionCandidates = functions.filter(f => Model.objectType(f.result).contains(root) && !receiverType(f).contains(root) && owned(f))
+        .filterNot(omitSuperseded(root, _))
+      val companionMethods = renderPublicMethodList(companionCandidates, Some(cls), hasReceiver = false, model, shapes, functionParts,
+        copyFunctions, contextGetters, diagnostics, resultClass = Option.when(cls != root)(cls))
+      // Every narrower type gets an exact constructor. Through conversions alone, `PwMultiAff(aff)` would be
+      // ambiguous: an affine expression converts to both `MultiAff` and `PwAff`, and neither converts to the other.
+      val exactConversions = objectTypes.filter(t => conversions.contains(t -> cls)).map(scalaTypeName)
+        .filterNot(from => companionMethods.exists(_.signature == s"apply($from)"))
+        .map { from =>
+          s"""  /** Convert a [[$from]]. */
+             |  def apply(value: $from): ${scalaTypeName(cls)} = summon[Conversion[$from, ${scalaTypeName(cls)}]](value)
+             |""".stripMargin
+        }
+      val listFactories = lists.get(cls).map(renderListFactories(cls, _, functionParts, contextGetters)).getOrElse("")
+      cls -> (instanceMethods, companionMethods.map(_.code).mkString + exactConversions.mkString + listFactories)
+    }.toMap
+
+    // A subtype offers every method of its supertypes, as ISL's C++ bindings do: `point.union(unionSet)` converts the
+    // point to a union set first. Its own methods take precedence. Among supertypes offering the same signature, the
+    // nearest wins, then the one declared first in `struct __isl_subclass(a) __isl_subclass(b)`: ISL's C++ rule.
+    val forwarders = classNames.map { cls =>
+      val className = scalaTypeName(cls)
+      val taken = mutable.Set.from(methodsByClass(cls)._1.map(_.erasedSignature))
+      val methods = for
+        (ancestor, _) <- model.supertypePaths(cls) if conversions.contains(cls -> ancestor)
+        method <- methodsByClass(ancestor)._1 if method.name != "toString" && taken.add(method.erasedSignature)
+      yield
+        val ancestorName = scalaTypeName(ancestor)
+        val arguments =
+          (if method.regularParameters.nonEmpty || method.name == "apply" then method.regularParameters.map(_._1).mkString("(", ", ", ")") else "") +
+            (if method.contextParameters.nonEmpty then method.contextParameters.map(_._1).mkString("(using ", ", ", ")") else "")
+        val docs = documentation(method.function, extra = Seq(s"Converts this value to a [[$ancestorName]] first."))
+        s"$docs  def ${method.name}${method.parameterClauses}: ${method.resultType} = summon[Conversion[$className, $ancestorName]](this).${method.name}$arguments\n"
+      cls -> methods.mkString
+    }.toMap
+
+    val classes = classNames.map { cls =>
+      val root = hierarchy.rootOf(cls)
+      val className = scalaTypeName(cls)
+      val (ownMethods, companionMethods) = methodsByClass(cls)
+      val instanceMethods = ownMethods.map(_.code).mkString + forwarders(cls)
+      val free = freeFunctions.get(root).filterNot(_ => NeverReleased.contains(root))
         .map(f => s"pointer => ${nativeLibrary(f.name, functionParts)}.${scalaIdentifier(f.name)}(pointer)")
         .getOrElse("_ => ()")
-      val copyMethod = copyFunctions.get(objectType).flatMap { function =>
-        contextExpression(objectType, "handle.pointer", contextGetters, functionParts) match
+      val copyMethod = copyFunctions.get(cls).flatMap { function =>
+        contextExpression(cls, "handle.pointer", contextGetters, functionParts) match
           case Right(context) => Some(
             s"""  /** Return an independently owned native copy. */
                |  def copy: $className = $className.owned(
@@ -400,18 +463,54 @@ object ScalaRenderer:
             diagnostics += s"unsupported Scala copy method ${function.signature}: $reason"
             None
       }.getOrElse("")
-      val classBody = copyMethod + instanceMethods
+      val listMembers = lists.get(cls).map(list => renderListMembers(ownMethods, list)).getOrElse("")
+      val classBody = copyMethod + instanceMethods + listMembers + Patterns.members.getOrElse(cls, "")
       val classDefinition =
-        val declaration = s"final class $className private[isl] (private[isl] val handle: NativeHandle)"
+        // `into`: wherever a value of this class is expected, its subtypes (or, for a list, Scala collections)
+        // convert to it without a feature warning.
+        val convertible = if model.typesWithSubtypes.contains(cls) || lists.contains(cls) then "into " else ""
+        val kind = convertible + (if hierarchy.isBase(cls) then "sealed abstract class" else "final class")
+        val sequence = lists.get(cls).fold("")(list => s" extends IndexedSeq[${scalaTypeName(list.element)}]")
+        val declaration = hierarchy.parentOf.get(cls) match
+          case None => s"$kind $className private[isl] (private[isl] val handle: NativeHandle)$sequence"
+          case Some(parent) =>
+            s"/** The [[${scalaTypeName(root)}]] subclass for `$cls`. */\n" +
+              s"$kind $className private[isl] (nativeHandle: NativeHandle) extends ${scalaTypeName(parent)}(nativeHandle)"
         if classBody.isEmpty then declaration else s"$declaration:\n$classBody"
+      // The subclass of a wrapped object is read from ISL once, when the wrapper is made.
+      val dispatch = hierarchy.familyByBase.get(cls).map { family =>
+        val discriminator = family.discriminator
+        val cases = family.subclasses.map { (subclass, value) =>
+          val target =
+            if hierarchy.isBase(subclass) then s"${scalaTypeName(subclass)}.subclass(pointer, handle)"
+            else s"new ${scalaTypeName(subclass)}(handle)"
+          s"      case $value => $target"
+        }.mkString("\n")
+        s"""  private[isl] def subclass(pointer: Ptr, handle: NativeHandle): $className =
+           |    ${nativeLibrary(discriminator.name, functionParts)}.${scalaIdentifier(discriminator.name)}(pointer) match
+           |$cases
+           |      case other => throw IllegalStateException(s"${discriminator.name} returned $$other")
+           |""".stripMargin
+      }
       val wrappers =
-        s"""  private[isl] def owned(pointer: Ptr): $className = new $className(NativeHandle.owned(pointer, $free))
-           |  private[isl] def borrowed(pointer: Ptr): $className = new $className(NativeHandle.borrowed(pointer))""".stripMargin
+        if cls != root then
+          val rootName = scalaTypeName(root)
+          s"""  private[isl] def owned(pointer: Ptr): $className = narrow($rootName.owned(pointer))
+             |  private[isl] def borrowed(pointer: Ptr): $className = narrow($rootName.borrowed(pointer))
+             |  private def narrow(value: $rootName): $className = value match
+             |    case value: $className => value
+             |    case other => throw IllegalStateException(s"expected $className, ISL returned $${other.getClass.getSimpleName}")""".stripMargin
+        else if dispatch.nonEmpty then
+          s"""  private[isl] def owned(pointer: Ptr): $className = subclass(pointer, NativeHandle.owned(pointer, $free))
+             |  private[isl] def borrowed(pointer: Ptr): $className = subclass(pointer, NativeHandle.borrowed(pointer))""".stripMargin
+        else
+          s"""  private[isl] def owned(pointer: Ptr): $className = new $className(NativeHandle.owned(pointer, $free))
+             |  private[isl] def borrowed(pointer: Ptr): $className = new $className(NativeHandle.borrowed(pointer))""".stripMargin
       s"""$classDefinition
          |
          |object $className:
          |$wrappers
-         |$companionMethods
+         |${dispatch.getOrElse("")}${conversionsTo.getOrElse(cls, "")}${Patterns.extractors(cls, hierarchy)}$companionMethods
          |""".stripMargin
     }.mkString("\n")
 
@@ -424,6 +523,7 @@ object ScalaRenderer:
 
     s"""package com.github.papychacal.isl
        |
+       |import scala.Conversion.into
        |import com.github.papychacal.isl.{unsafe => native}
        |import com.github.papychacal.isl.unsafe.Ptr
        |
@@ -431,6 +531,100 @@ object ScalaRenderer:
        |$classes
        |object ISL:
        |$globals
+       |""".stripMargin
+
+  /**
+   * An ISL list type: an `isl_*_list` with the functions of ISL's list template that the Scala class needs,
+   * an indexed getter, a size, an allocator and an `add` that takes the list. Its class is an `IndexedSeq`
+   * of its elements. A list type lacking one of them stays an ordinary class.
+   */
+  private final case class ListType(
+      element: String,
+      size: FunctionDecl,
+      getAt: FunctionDecl,
+      alloc: FunctionDecl,
+      add: FunctionDecl,
+      copyElement: FunctionDecl,
+      free: FunctionDecl
+  )
+
+  private object ListType:
+    /** ISL list functions dropped for the `IndexedSeq` methods doing the same: `foreach`, `map`, `forall`. */
+    val ReplacedBySeq: Vector[String] = Vector("foreach", "map", "every")
+    /** ISL list methods with the signature of an `IndexedSeq` method, which they override. */
+    val Overrides: Set[String] = Set("reverse()")
+
+  private def listTypes(
+      objectTypes: Vector[String],
+      functions: Vector[FunctionDecl],
+      copyFunctions: Map[String, FunctionDecl],
+      freeFunctions: Map[String, FunctionDecl],
+      contextGetters: Map[String, FunctionDecl]
+  ): Map[String, ListType] =
+    val byName = functions.map(f => f.name -> f).toMap
+    def objectAt(function: FunctionDecl, index: Int) = function.parameters.lift(index).flatMap(p => Model.objectType(p.cType))
+    def isInt(cType: CType) = cType.canonical == "int"
+    objectTypes.filter(_.endsWith("_list")).flatMap { cls =>
+      for
+        getAt <- byName.get(s"${cls}_get_at")
+        if getAt.parameters.size == 2 && objectAt(getAt, 0).contains(cls) && isInt(getAt.parameters(1).cType)
+        element <- Model.objectType(getAt.result)
+        size <- byName.get(s"${cls}_size")
+        if size.parameters.size == 1 && objectAt(size, 0).contains(cls) && isInt(size.result)
+        alloc <- byName.get(s"${cls}_alloc")
+        if alloc.parameters.size == 2 && objectAt(alloc, 0).contains("isl_ctx") && Model.objectType(alloc.result).contains(cls)
+        add <- byName.get(s"${cls}_add")
+        if add.parameters.size == 2 && objectAt(add, 0).contains(cls) && objectAt(add, 1).contains(element) &&
+          add.parameters.forall(_.ownership.contains(Ownership.Take)) && Model.objectType(add.result).contains(cls)
+        copyElement <- copyFunctions.get(element)
+        free <- freeFunctions.get(cls)
+        if contextGetters.contains(element)
+      yield cls -> ListType(element, size, getAt, alloc, add, copyElement, free)
+    }.toMap
+
+  /** `apply(index)`, which `IndexedSeq` requires, and identity equality, which `Seq` would replace. */
+  private def renderListMembers(ownMethods: Vector[RenderedMethod], list: ListType): String =
+    val element = scalaTypeName(list.element)
+    val getter = ownMethods.find(_.functionName == list.getAt.name).map(_.name)
+      .getOrElse(throw IllegalStateException(s"${list.getAt.name} has no Scala method"))
+    s"""  /** The element at `index`, from 0 to `length - 1`. */
+       |  def apply(index: Int): $element =
+       |    if index < 0 || index >= length then throw IndexOutOfBoundsException(s"index $$index out of bounds for length $$length")
+       |    $getter(index)
+       |  /** Reference equality, as for every ISL object: `Seq` would compare elements instead. */
+       |  override def equals(that: Any): Boolean = that match
+       |    case reference: AnyRef => this eq reference
+       |    case _ => false
+       |  override def hashCode: Int = System.identityHashCode(this)
+       |""".stripMargin
+
+  /** `from`, `apply` and the conversion from Scala collections. */
+  private def renderListFactories(
+      cls: String,
+      list: ListType,
+      functionParts: Map[String, Int],
+      contextGetters: Map[String, FunctionDecl]
+  ): String =
+    val className = scalaTypeName(cls)
+    val element = scalaTypeName(list.element)
+    def native(function: FunctionDecl) = s"${nativeLibrary(function.name, functionParts)}.${scalaIdentifier(function.name)}"
+    val elementContext = contextExpression(list.element, "value.handle.pointer", contextGetters, functionParts)
+      .getOrElse(throw IllegalStateException(s"${list.element} has no context getter"))
+    s"""  /**
+       |   * A list of `values`, each converted to a [[$element]].
+       |   *
+       |   * The list takes the context of its first element; an empty one takes the given context. Built in linear time.
+       |   */
+       |  def from[A](values: IterableOnce[A])(using context: Ctx, element: ListElement[A, $element]): $className =
+       |    $className.owned(NativeList.build[A, $element](values, element, context.handle.pointer,
+       |      value => $elementContext,
+       |      (context, capacity) => NativeCall.requiredPointer(context, "${list.alloc.name}")(${native(list.alloc)}(context, capacity)),
+       |      (context, list, value) => NativeCall.requiredPointer(context, "${list.add.name}")(${native(list.add)}(list, ${native(list.copyElement)}(value.handle.pointer))),
+       |      pointer => ${native(list.free)}(pointer)))
+       |  /** A list of `values`: same as [[from]]. */
+       |  def apply[A](values: IterableOnce[A])(using Ctx, ListElement[A, $element]): $className = from(values)
+       |  /** A Scala collection converts to a [[$className]] wherever one is expected; its elements convert to [[$element]]. */
+       |  given [A](using Ctx, ListElement[A, $element]): Conversion[IterableOnce[A], $className] = from(_)
        |""".stripMargin
 
   private def renderPublicMethods(
@@ -444,27 +638,60 @@ object ScalaRenderer:
       contextGetters: Map[String, FunctionDecl],
       diagnostics: mutable.ArrayBuffer[String]
   ): String =
+    renderPublicMethodList(functions, owner, hasReceiver, model, shapes, functionParts, copyFunctions, contextGetters, diagnostics)
+      .map(_.code).mkString
+
+  /**
+   * The methods of one class or companion, as (Scala signature, C function, code).
+   *
+   * `inherited` holds the signatures of the superclasses' methods. A method that would override one of them
+   * keeps its `get` prefix, or is omitted: the two are different C functions, so neither may replace the other.
+   */
+  private def renderPublicMethodList(
+      functions: Vector[FunctionDecl],
+      owner: Option[String],
+      hasReceiver: Boolean,
+      model: IslModel,
+      shapes: Map[String, Shape],
+      functionParts: Map[String, Int],
+      copyFunctions: Map[String, FunctionDecl],
+      contextGetters: Map[String, FunctionDecl],
+      diagnostics: mutable.ArrayBuffer[String],
+      inherited: Set[String] = Set.empty,
+      methodNames: Map[String, String] = Map.empty,
+      resultClass: Option[String] = None
+  ): Vector[RenderedMethod] =
     def render(stripGetFrom: FunctionDecl => Boolean) = functions.flatMap { function =>
       renderPublicMethod(function, owner, hasReceiver, model, shapes, functionParts, copyFunctions, contextGetters,
-        stripGet = stripGetFrom(function)) match
+        stripGet = stripGetFrom(function), methodNames = methodNames, resultClass = resultClass) match
         case Right(method) => Some(method)
         case Left(reason) =>
           diagnostics += s"unsupported Scala API declaration ${function.signature}: $reason"
           None
     }
     val initiallyRendered = render(_ => true)
-    val collidingGetters = initiallyRendered.groupBy(_._1).valuesIterator.filter(_.size > 1).flatten
-      .map(_._2).filter(isGetFunction(_, owner)).toSet
+    val collidingGetters = initiallyRendered.groupBy(_.signature).valuesIterator.filter(_.size > 1).flatten
+      .map(_.functionName).filter(isGetFunction(_, owner)).toSet
     collidingGetters.toVector.sorted.foreach { functionName =>
       diagnostics += s"kept get prefix for $functionName because stripping it would create a Scala signature collision"
     }
-    val rendered = if collidingGetters.isEmpty then initiallyRendered else render(function => !collidingGetters.contains(function.name))
+    val overridingGetters = initiallyRendered.filter(method => inherited.contains(method.signature))
+      .map(_.functionName).filter(isGetFunction(_, owner)).toSet -- collidingGetters
+    overridingGetters.toVector.sorted.foreach { functionName =>
+      diagnostics += s"kept get prefix for $functionName because its superclass has a method of the same Scala signature"
+    }
+    val keepGet = collidingGetters ++ overridingGetters
+    val rendered = if keepGet.isEmpty then initiallyRendered else render(function => !keepGet.contains(function.name))
+    val (overriding, own) = rendered.partition(method => inherited.contains(method.signature))
+    overriding.foreach { method =>
+      diagnostics += s"omitted ${method.functionName}: its superclass has a method of the same Scala signature '${method.signature}'"
+    }
     // Type erasure can make distinct C signatures collide. Keep one binding and report every collision.
-    rendered.groupBy(_._1).toVector.sortBy(_._1).map { (signature, choices) =>
+    own.groupBy(_.signature).toVector.sortBy(_._1).map { (signature, choices) =>
       if choices.size > 1 then
-        diagnostics += s"Scala signature collision '$signature': ${choices.map(_._2).mkString(", ")}"
-      choices.head._3
-    }.mkString
+        diagnostics += s"Scala signature collision '$signature': ${choices.map(_.functionName).mkString(", ")}"
+      choices.head
+    }
 
   private def renderPublicMethod(
       function: FunctionDecl,
@@ -475,8 +702,10 @@ object ScalaRenderer:
       functionParts: Map[String, Int],
       copyFunctions: Map[String, FunctionDecl],
       contextGetters: Map[String, FunctionDecl],
-      stripGet: Boolean
-  ): Either[String, (String, String, String)] =
+      stripGet: Boolean,
+      methodNames: Map[String, String] = Map.empty,
+      resultClass: Option[String] = None
+  ): Either[String, RenderedMethod] =
     if function.result.isCallback then
       return Left("returning a native callback requires an explicit lifetime policy")
     val dropped = if hasReceiver then 1 else 0
@@ -487,7 +716,7 @@ object ScalaRenderer:
       userIndices = users.map(_._2).toSet
       visibleParameters = function.parameters.zipWithIndex.drop(dropped)
         .filterNot((_, index) => userIndices.contains(index)).map(_._1)
-      resultType <- publicResultType(function, model, shapes)
+      resultType <- publicResultType(function, model, shapes, resultClass)
       parameterTypes <- sequence(visibleParameters.map(p => publicType(p.cType, model, shapes, isResult = false)))
       context <- callContext(function, hasReceiver, model, contextGetters, functionParts)
       arguments <- sequence(function.parameters.zipWithIndex.map { (parameter, index) =>
@@ -511,23 +740,28 @@ object ScalaRenderer:
         Option.when(function.name.endsWith("_alloc") || function.constructor)(Ownership.Give)
       )
       converted <- renderResult(function, effectiveOwnership,
-        s"${nativeLibrary(function.name, functionParts)}.${scalaIdentifier(function.name)}(${arguments.mkString(", ")})", context, model)
+        s"${nativeLibrary(function.name, functionParts)}.${scalaIdentifier(function.name)}(${arguments.mkString(", ")})", context, model,
+        resultClass)
     yield
       val ordinaryMethodName =
         if !hasReceiver && owner.nonEmpty && isCompanionConstructor(function, owner.get) then "apply"
-        else publicMethodName(function.name, owner, stripGet)
+        else methodNames.getOrElse(function.name, publicMethodName(function.name, owner, stripGet))
       val originalMethodName = publicMethodName(function.name, owner, stripGet = false)
       val methodName =
         if hasReceiver && visibleParameters.isEmpty && originalMethodName == "toStr" && resultType == "String" then "toString"
         else ordinaryMethodName
       val renderedParameters = visibleParameters.zip(parameterTypes).map { (parameter, tpe) =>
-        parameter -> s"${scalaIdentifier(parameter.name)}: $tpe"
+        parameter -> (scalaIdentifier(parameter.name) -> tpe)
       }
-      val regularParameters = renderedParameters.filterNot((parameter, _) => isContext(parameter)).map(_._2)
-      val contextParameters = renderedParameters.filter((parameter, _) => isContext(parameter)).map(_._2)
+      val regularTyped = renderedParameters.filterNot((parameter, _) => isContext(parameter)).map(_._2)
+      val contextTyped = renderedParameters.filter((parameter, _) => isContext(parameter)).map(_._2)
+      val regularParameters = regularTyped.map((name, tpe) => s"$name: $tpe")
+      val contextParameters = contextTyped.map((name, tpe) => s"$name: $tpe")
+      // `apply` always has an explicit parameter list: `AstBuild()` must compile, and a using-only
+      // `apply` would leave callers writing `AstBuild.apply`.
       val regularClause =
         if regularParameters.nonEmpty then s"(${regularParameters.mkString(", ")})"
-        else if contextParameters.isEmpty && methodName == "apply" then "()"
+        else if methodName == "apply" then "()"
         else ""
       val contextClause = Option.when(contextParameters.nonEmpty)(s"(using ${contextParameters.mkString(", ")})").getOrElse("")
       val parameterClauses = regularClause + contextClause
@@ -546,7 +780,32 @@ object ScalaRenderer:
             s"Callbacks.scoped($closure) { $variable => $inner }"
           }
           s"$docs  $declaration $methodName$parameterClauses: $finalResultType = $body\n"
-      (signature, function.name, method)
+      RenderedMethod(signature, function, method, methodName, regularTyped, contextTyped, parameterClauses, finalResultType)
+
+  /**
+   * A public method: `signature` is its name with its Scala parameter types, the key for collisions;
+   * `parameters` are (name, Scala type) pairs, the context parameters apart.
+   */
+  private final case class RenderedMethod(
+      signature: String,
+      function: FunctionDecl,
+      code: String,
+      name: String,
+      regularParameters: Vector[(String, String)],
+      contextParameters: Vector[(String, String)],
+      parameterClauses: String,
+      resultType: String
+  ):
+    def functionName: String = function.name
+
+    /** The signature after type erasure: two methods sharing one cannot both be declared in a class. */
+    def erasedSignature: String =
+      def erase(tpe: String) =
+        if tpe.contains("=>") then
+          val parameters = tpe.drop(1).takeWhile(_ != ')')
+          s"Function${if parameters.isBlank then 0 else parameters.count(_ == ',') + 1}"
+        else tpe.takeWhile(_ != '[')
+      s"$name(${(regularParameters ++ contextParameters).map((_, tpe) => erase(tpe)).mkString(",")})"
 
   private def isContext(parameter: Parameter): Boolean =
     Model.objectType(parameter.cType).contains("isl_ctx")
@@ -581,16 +840,16 @@ object ScalaRenderer:
     // An object returned by an ISL callback is always __isl_give: ISL keeps the reference
     // it receives, so hand it a copy while the Scala wrapper keeps its own.
     val resultCopy = resultType.flatMap(copyFunctions.get)
-    // Every ISL callback returning a copyable object whose first argument has the same type
-    // takes that argument (map, map_descendant, at_each_domain): the wrapper must own it.
-    val takenByConvention =
-      if resultCopy.nonEmpty && visible.headOption.flatMap(Model.objectType) == resultType then Set(0) else Set.empty[Int]
-    val taken = CallbackOwnershipRules.takenArguments.getOrElse((function.name, parameter.name), Set.empty) ++ takenByConvention
-    val ownedBindings = visible.zipWithIndex.collect {
-      case (cType, index) if taken.contains(index) && Model.objectType(cType).nonEmpty =>
-        val variable = s"_ownedArg${index + 1}"
-        val objectType = Model.objectType(cType).get
-        (index, variable, s"val $variable = ${wrapObject(objectType, "owned", s"arg${index + 1}")}")
+    // Every object argument becomes an owned wrapper, which the closure may keep: a taken argument is ISL's
+    // reference handed over, a kept one gets a reference of its own. See `callbackArgumentOwnership`.
+    val ownedBindings = visible.zipWithIndex.flatMap { (cType, index) =>
+      val argument = s"arg${index + 1}"
+      val variable = s"_ownedArg${index + 1}"
+      callbackArgumentOwnership(parameter, index, copyFunctions).collect {
+        case CallbackArgument.Taken(objectType) => (index, variable, s"val $variable = ${wrapObject(objectType, "owned", argument)}")
+        case CallbackArgument.Copied(objectType, copy) =>
+          (index, variable, s"val $variable = ${wrapObject(objectType, "owned", s"${nativeLibrary(copy.name, functionParts)}.${scalaIdentifier(copy.name)}($argument)")}")
+      }
     }
     val convertedArguments = visible.zipWithIndex.map { (cType, index) =>
       ownedBindings.find(_._1 == index).map(_._2).getOrElse(callbackArgument(cType, s"arg${index + 1}"))
@@ -621,7 +880,6 @@ object ScalaRenderer:
       case None =>
         publicCTypeName(parameter.cType) match
           case "isl_bool" => Right(s"if $name then 1 else 0")
-          case "isl_stat" => Right(s"$name.nativeValue")
           case "isl_size" => Right(name)
           case value if value.startsWith("enum isl_") => Right(s"$name.nativeValue")
           case _ => Right(name)
@@ -630,8 +888,7 @@ object ScalaRenderer:
     Model.objectType(cType) match
       case Some(objectType) => wrapObject(objectType, "borrowed", name)
       case None => publicCTypeName(cType) match
-        case "isl_bool" => s"IslBool.fromNative($name)"
-        case "isl_stat" => s"IslStat.fromNative($name)"
+        case "isl_bool" => s"($name == 1)"
         case "isl_size" => name
         case value if value.startsWith("enum isl_") =>
           s"${scalaTypeName(value.stripPrefix("enum "))}.fromNative($name)"
@@ -641,7 +898,9 @@ object ScalaRenderer:
     Model.objectType(cType) match
       case Some(_) => s"$invocation.handle.pointer"
       case None => publicCTypeName(cType) match
-        case "isl_bool" | "isl_stat" => s"$invocation.nativeValue"
+        // A failure is a Scala exception, which the trampoline turns into ISL's error value.
+        case "isl_bool" => s"(if $invocation then 1 else 0)"
+        case "isl_stat" => s"{ $invocation; 0 }"
         case "isl_size" => invocation
         case value if value.startsWith("enum isl_") => s"$invocation.nativeValue"
         case _ => invocation
@@ -654,9 +913,10 @@ object ScalaRenderer:
       ownership: Option[Ownership],
       call: String,
       context: Option[String],
-      model: IslModel
+      model: IslModel,
+      resultClass: Option[String] = None
   ): Either[String, String] =
-    Model.objectType(function.result) match
+    Model.objectType(function.result).map(objectType => resultClass.getOrElse(objectType)) match
       case Some(objectType) =>
         val wrap = if ownership.contains(Ownership.Give) then "owned" else "borrowed"
         if objectType == "isl_ctx" && function.name.startsWith("isl_ctx_alloc") then
@@ -698,9 +958,10 @@ object ScalaRenderer:
   private def publicResultType(
       function: FunctionDecl,
       model: IslModel,
-      shapes: Map[String, Shape]
+      shapes: Map[String, Shape],
+      resultClass: Option[String] = None
   ): Either[String, String] =
-    Model.objectType(function.result) match
+    Model.objectType(function.result).map(objectType => resultClass.getOrElse(objectType)) match
       case Some(objectType) =>
         val name = scalaTypeName(objectType)
         Right(if OptionalObjectResults.names.contains(function.name) then s"Option[$name]" else name)
@@ -763,8 +1024,9 @@ object ScalaRenderer:
       case None =>
         publicCTypeName(cType) match
           case "void" => Right("Unit")
-          case "isl_bool" => Right(if callbackBoundary then "IslBool" else "Boolean")
-          case "isl_stat" => Right(if callbackBoundary || !isResult then "IslStat" else "Unit")
+          case "isl_bool" => Right("Boolean")
+          case "isl_stat" if isResult => Right("Unit")
+          case "isl_stat" => Left("an isl_stat argument has no Scala counterpart")
           case "isl_size" => Right("Int")
           case value if value.startsWith("enum isl_") =>
             val enumName = scalaTypeName(value.stripPrefix("enum "))
@@ -776,26 +1038,42 @@ object ScalaRenderer:
           case value if integer64(value) => Right("Long")
           case value => Left(s"unsupported Scala type '$value'")
 
-  private def renderEnum(enumDecl: EnumDecl): String =
+  private def renderEnum(enumDecl: EnumDecl, diagnostics: mutable.ArrayBuffer[String]): String =
     val typeName = scalaTypeName(enumDecl.name)
     val unique = enumDecl.values.distinctBy(_.name).filterNot(isErrorEnumValue)
-    val cases = unique.map { value =>
-      val prefix = enumDecl.name + "_"
-      val short = value.name.stripPrefix(prefix)
-      s"  case ${enumCaseName(short)} extends $typeName(${value.value})"
+    val prefix = enumValuePrefix(enumDecl)
+    unique.filterNot(_.name.startsWith(prefix)).foreach { value =>
+      diagnostics += s"enum value ${value.name} does not start with $prefix; its Scala case keeps the full name"
+    }
+    def caseName(value: EnumValue) = enumCaseName(value.name.stripPrefix(prefix))
+    // The first value declared with a given number is the Scala case; later ones are aliases of it.
+    val canonical = unique.distinctBy(_.value)
+    val canonicalByValue = canonical.map(value => value.value -> value).toMap
+    val aliases = unique.filterNot(canonical.contains)
+    val cases = canonical.map { value =>
+      s"  case ${caseName(value)} extends $typeName(${value.value})"
     }.mkString("\n")
-    val lookups = unique.distinctBy(_.value).map { value =>
-      val prefix = enumDecl.name + "_"
-      s"    case ${value.value} => ${enumCaseName(value.name.stripPrefix(prefix))}"
+    val aliasDefinitions = aliases.map { value =>
+      val target = canonicalByValue(value.value)
+      s"""  /** Alias of [[${caseName(target)}]]: `${value.name}` and `${target.name}` have the same value. */
+         |  val ${caseName(value)}: ${caseName(target)}.type = ${caseName(target)}
+         |""".stripMargin
+    }.mkString("\n")
+    val lookups = canonical.map { value =>
+      s"    case ${value.value} => ${caseName(value)}"
     }.mkString("\n")
     s"""enum $typeName(val nativeValue: Int):
        |$cases
        |
        |object $typeName:
-       |  private[isl] def fromNative(value: Int): $typeName = value match
+       |${aliasDefinitions}${if aliases.isEmpty then "" else "\n"}  private[isl] def fromNative(value: Int): $typeName = value match
        |$lookups
        |    case other => throw IllegalArgumentException(s"invalid $typeName ABI value: $$other")
        |""".stripMargin
+
+  /** ISL names enum values after the enum, without its `_type` suffix: `isl_dim_type` has `isl_dim_set`. */
+  private def enumValuePrefix(enumDecl: EnumDecl): String =
+    enumDecl.name.stripSuffix("_type") + "_"
 
   private def checkedScalarResult(cType: CType, model: IslModel): Boolean =
     publicCTypeName(cType) match
@@ -829,14 +1107,179 @@ object ScalaRenderer:
   private def nativeLibrary(functionName: String, functionParts: Map[String, Int]): String =
     s"native.ISLLibrary${functionParts(functionName)}"
 
-  private object CallbackOwnershipRules:
-    // libclang's function-pointer type erases annotations on nested parameters.
-    // Keep these source-reviewed exceptions explicit until the model reads tokens for nested declarators.
-    val takenArguments: Map[(String, String), Set[Int]] = Map(
-      ("isl_set_foreach_point", "fn") -> Set(0),
-      ("isl_union_set_foreach_point", "fn") -> Set(0),
-      ("isl_ast_build_set_create_leaf", "fn") -> Set(0)
+  /**
+   * Conversions between object types, by target type, from `struct __isl_subclass(super) isl_type`.
+   *
+   * Each direct pair converts through ISL's own function, `isl_union_set_from_set` or `isl_set_to_union_set`.
+   * The companion of every supertype offers a `given Conversion` from each of its subtypes, direct or not:
+   * a point converts to a union set through a basic set and a set.
+   * Returns the definitions by companion, and the (subtype, supertype) pairs that convert.
+   */
+  private def renderConversions(
+      model: IslModel,
+      objectTypes: Vector[String],
+      functions: Vector[FunctionDecl],
+      functionParts: Map[String, Int],
+      copyFunctions: Map[String, FunctionDecl],
+      contextGetters: Map[String, FunctionDecl],
+      diagnostics: mutable.ArrayBuffer[String]
+  ): (Map[String, String], Set[(String, String)]) =
+    val known = objectTypes.toSet
+    def converter(from: String, to: String): Option[FunctionDecl] =
+      Seq(s"${to}_from_${from.stripPrefix("isl_")}", s"${from}_to_${to.stripPrefix("isl_")}").iterator
+        .flatMap(name => functions.find(_.name == name))
+        .find(f => f.parameters.size == 1 && Model.objectType(f.parameters.head.cType).contains(from) && Model.objectType(f.result).contains(to))
+    val direct = (for
+      (from, tos) <- model.supertypes.toVector.sortBy(_._1) if known.contains(from)
+      to <- tos if known.contains(to)
+    yield
+      val function = converter(from, to)
+      if function.isEmpty then diagnostics += s"no native conversion from $from to $to: ${scalaTypeName(from)} is not usable as ${scalaTypeName(to)}"
+      function.map((from, to) -> _)).flatten.toMap
+    val directDefinitions = direct.toVector.sortBy(_._1).flatMap { case ((from, to), function) =>
+      val argument = if function.parameters.head.ownership.contains(Ownership.Take) then
+        copyFunctions.get(from).map(copy => s"${nativeLibrary(copy.name, functionParts)}.${scalaIdentifier(copy.name)}(value.handle.pointer)")
+      else Some("value.handle.pointer")
+      (for
+        argument <- argument.toRight(s"$from has no copy function")
+        context <- contextExpression(from, "value.handle.pointer", contextGetters, functionParts)
+      yield to ->
+        s"""  /** Convert through `${function.name}`. */
+           |  private[isl] def convert(value: ${scalaTypeName(from)}): ${scalaTypeName(to)} =
+           |    ${scalaTypeName(to)}.owned(NativeCall.requiredPointer($context, "${function.name}")(${nativeLibrary(function.name, functionParts)}.${scalaIdentifier(function.name)}($argument)))
+           |""".stripMargin) match
+        case Right(definition) => Some(definition)
+        case Left(reason) =>
+          diagnostics += s"unsupported conversion ${function.signature}: $reason"
+          None
+    }
+    // Only paths whose every step converts natively.
+    val givens = known.toVector.sorted.flatMap { from =>
+      model.supertypePaths(from).flatMap { (to, path) =>
+        val steps = (from +: path).sliding(2).map(pair => pair(0) -> pair(1)).toVector
+        Option.when(known.contains(to) && steps.forall(direct.contains)) {
+          val body = steps.foldLeft("value")((inner, step) => s"${scalaTypeName(step._2)}.convert($inner)")
+          val via = if path.size > 1 then s" through ${path.init.map(t => s"[[${scalaTypeName(t)}]]").mkString(", ")}" else ""
+          (to, from,
+            s"""  /** A [[${scalaTypeName(from)}]] is usable as a [[${scalaTypeName(to)}]]$via. */
+               |  given Conversion[${scalaTypeName(from)}, ${scalaTypeName(to)}] = value => $body
+               |""".stripMargin)
+        }
+      }
+    }
+    ((directDefinitions ++ givens.map((to, _, definition) => to -> definition)).groupMap(_._1)(_._2).view.mapValues(_.mkString).toMap,
+      givens.map((to, from, _) => from -> to).toSet)
+
+  /** The subclass families of the API's object types; see [[SubclassFamily]]. */
+  private final class Hierarchy(families: Vector[SubclassFamily], functions: Vector[FunctionDecl], aliases: Map[String, String]):
+    val familyByBase: Map[String, SubclassFamily] = families.map(family => family.base -> family).toMap
+    val parentOf: Map[String, String] = families.flatMap(family => family.subclasses.map((subclass, _) => subclass -> family.base)).toMap
+
+    def isBase(cls: String): Boolean = familyByBase.contains(cls)
+
+    def rootOf(cls: String): String = parentOf.get(cls).fold(cls)(rootOf)
+
+    /** Every subclass below `cls`, each followed by its own subclasses. */
+    def descendants(cls: String): Vector[String] =
+      familyByBase.get(cls).toVector.flatMap(_.subclasses.map(_._1)).flatMap(subclass => subclass +: descendants(subclass))
+
+    /** ISL's rule: a function of `root` belongs to the most specific class whose name prefixes the function's. */
+    def owningClass(root: String, function: FunctionDecl): String =
+      descendants(root).filter(subclass => function.name.startsWith(subclass + "_")).maxByOption(_.length).getOrElse(root)
+
+    /** A discriminator on a subclass is named after it: `isl_ast_expr_op_get_type` is `AstExprOp.opType`. */
+    val methodNames: Map[String, String] = families.flatMap { family =>
+      parentOf.get(family.base).map(parent => family.discriminator.name -> (lowerCamel(family.base.stripPrefix(parent + "_")) + "Type"))
+    }.toMap
+
+    /**
+     * The subclass function that a function of a base class is an alternative name for, according to ISL's manual.
+     *
+     * `isl_ast_expr_get_id` is an alternative name for `isl_ast_expr_id_get_id`, so `AstExprId.id` replaces it.
+     * Names alone cannot decide this: `isl_schedule_node_get_domain` applies to every node, unlike
+     * `isl_schedule_node_domain_get_domain`, and the manual does not call either an alternative name.
+     */
+    def supersededBy(root: String, function: FunctionDecl): Option[FunctionDecl] =
+      val owner = owningClass(root, function)
+      aliases.get(function.name).flatMap(target => functions.find(_.name == target))
+        .filter(target => descendants(owner).contains(owningClass(root, target)))
+
+  /**
+   * Pattern support for AST expressions, keyed by C class name.
+   *
+   * The members are written against the method names the generator derives; the test suite compiles against them.
+   */
+  private object Patterns:
+    val members: Map[String, String] = Map(
+      "isl_ast_expr_op" ->
+        """  /** The arguments, in order. */
+          |  def args: List[AstExpr] = List.tabulate(nArg)(arg)
+          |""".stripMargin
     )
+
+    /** Fields matched by `unapply`, as (member, Scala type). */
+    private val fields: Map[String, Vector[(String, String)]] = Map(
+      "isl_ast_expr_id" -> Vector("id" -> "Id"),
+      "isl_ast_expr_int" -> Vector("`val`" -> "Val"),
+      "isl_ast_expr_op" -> Vector("opType" -> "AstExprOpType", "args" -> "List[AstExpr]")
+    )
+
+    /** Each subclass of these bases matches its arguments as a sequence: `AstExprOpAdd(left, right)`. */
+    private val sequences: Map[String, (String, String)] = Map("isl_ast_expr_op" -> ("args", "AstExpr"))
+
+    def extractors(cls: String, hierarchy: Hierarchy): String =
+      val className = scalaTypeName(cls)
+      val single = fields.get(cls).map { values =>
+        val (tpe, value) =
+          if values.size == 1 then (values.head._2, s"value.${values.head._1}")
+          else (values.map(_._2).mkString("(", ", ", ")"), values.map(v => s"value.${v._1}").mkString("(", ", ", ")"))
+        s"""  /** Match by ${values.map(v => s"`${v._1.replace("`", "")}`").mkString(" and ")}. */
+           |  def unapply(value: $className): Some[$tpe] = Some($value)
+           |""".stripMargin
+      }
+      val sequence = hierarchy.parentOf.get(cls).filterNot(_ => hierarchy.isBase(cls)).flatMap(sequences.get).map { (member, element) =>
+        s"""  /** Match by `$member`. */
+           |  def unapplySeq(value: $className): Some[List[$element]] = Some(value.$member)
+           |""".stripMargin
+      }
+      (single ++ sequence).mkString
+
+  /** How an object passed to a callback reaches the closure. */
+  private enum CallbackArgument:
+    /** `__isl_take`: ISL hands its reference to the closure. */
+    case Taken(objectType: String)
+    /** `__isl_keep`, or unannotated: ISL keeps its reference, so the closure gets a copy it owns. */
+    case Copied(objectType: String, copy: FunctionDecl)
+    /** No copy function: valid only while the callback runs. */
+    case Borrowed(objectType: String, reason: String)
+
+  /**
+   * The ownership of argument `index` of `callback`; None unless it is an object.
+   *
+   * A taken object without a copy function stays borrowed: the closure must hand it back, as `print_for`
+   * returns the printer it received, and ISL must remain its only owner.
+   */
+  private def callbackArgumentOwnership(callback: Parameter, index: Int, copyFunctions: Map[String, FunctionDecl]): Option[CallbackArgument] =
+    callback.cType.callbackParameters.lift(index).flatMap(Model.objectType).map { objectType =>
+      (callback.callbackOwnership.lift(index).flatten, copyFunctions.get(objectType)) match
+        case (Some(Ownership.Take), Some(_)) => CallbackArgument.Taken(objectType)
+        case (Some(Ownership.Take), None) => CallbackArgument.Borrowed(objectType, "taken but has no copy function: the closure must return it")
+        case (_, Some(copy)) => CallbackArgument.Copied(objectType, copy)
+        case (_, None) => CallbackArgument.Borrowed(objectType, "kept but has no copy function: valid only during the callback")
+    }
+
+  /** Callback arguments that are not plain owned values, or whose ownership ISL does not annotate. */
+  private def callbackOwnershipDiagnostics(functions: Vector[FunctionDecl], copyFunctions: Map[String, FunctionDecl]): Vector[String] =
+    for
+      function <- functions
+      callback <- function.parameters if callback.cType.isCallback
+      index <- callback.cType.callbackParameters.indices
+      ownership <- callbackArgumentOwnership(callback, index, copyFunctions).toVector
+      message <- (ownership match
+        case CallbackArgument.Borrowed(objectType, reason) => Vector(s"$objectType $reason")
+        case _ => Vector.empty) ++
+        Option.when(callback.callbackOwnership.lift(index).flatten.isEmpty)("has no ownership annotation: copied")
+    yield s"callback argument ${index + 1} of ${callback.name} in ${function.name}: $message"
 
   private object OptionalObjectResults:
     // These functions explicitly use a null result to represent absence as well
@@ -864,10 +1307,7 @@ object ScalaRenderer:
 
   private def scalaTypeName(cName: String): String =
     cName.stripPrefix("enum ").stripPrefix("isl_").split('_').filter(_.nonEmpty)
-      .map(part => part.head.toUpper + part.tail).mkString match
-        case "Bool" => "IslBool"
-        case "Stat" => "IslStat"
-        case other => other
+      .map(part => part.head.toUpper + part.tail).mkString
 
   private def enumCaseName(name: String): String =
     val candidate = name.split('_').filter(_.nonEmpty).map(part => part.head.toUpper + part.tail.toLowerCase).mkString

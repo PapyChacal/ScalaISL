@@ -5,32 +5,6 @@ import java.util.concurrent.{ConcurrentHashMap, ConcurrentLinkedQueue}
 import java.util.concurrent.atomic.AtomicLong
 import com.github.papychacal.isl.unsafe.{Pointers, Ptr, RuntimeLibrary}
 
-/** Native `isl_bool`, retained for callbacks that need to report failure to C. */
-enum IslBool(val nativeValue: Int):
-  case Error extends IslBool(-1)
-  case False extends IslBool(0)
-  case True extends IslBool(1)
-
-object IslBool:
-  /** Decode the exact three-value C representation. */
-  def fromNative(value: Int): IslBool = value match
-    case -1 => Error
-    case 0 => False
-    case 1 => True
-    case other => throw IllegalArgumentException(s"invalid isl_bool ABI value: $other")
-
-/** Native `isl_stat`, retained for callbacks that need to report failure to C. */
-enum IslStat(val nativeValue: Int):
-  case Error extends IslStat(-1)
-  case Ok extends IslStat(0)
-
-object IslStat:
-  /** Decode the exact two-value C representation. */
-  def fromNative(value: Int): IslStat = value match
-    case -1 => Error
-    case 0 => Ok
-    case other => throw IllegalArgumentException(s"invalid isl_stat ABI value: $other")
-
 /** ISL's context error categories, plus the case where no diagnostic was recorded. */
 enum IslErrorKind:
   case Abort, Allocation, Unknown, Internal, Invalid, Quota, Unsupported
@@ -307,3 +281,60 @@ private[isl] object Callbacks:
     if failure != null then
       pending.remove()
       throw failure
+
+/**
+ * Evidence that a value of type `A` can be stored in an ISL list of `T`: it is a `T`, or converts to one.
+ *
+ * With it, a `List[Aff]` is accepted where a `PwAffList` is expected.
+ */
+final class ListElement[-A, T] private[isl] (private[isl] val convert: A => T)
+
+object ListElement extends ListElementConversions:
+  /** A `T`, or one of its subclasses, is stored as is. */
+  given exact[T]: ListElement[T, T] = ListElement[T, T](value => value)
+
+/** Lower priority than [[ListElement.exact]]: an empty `Nil` has many conversions to `T` but needs none. */
+trait ListElementConversions:
+  given converted[A, T](using conversion: Conversion[A, T]): ListElement[A, T] = ListElement(conversion)
+
+private[isl] object NativeList:
+  /**
+   * Build an ISL list from Scala values and return its owned pointer.
+   *
+   * The pointer is threaded through `add`, which takes it, so ISL never duplicates the list:
+   * linear time. Adding through the public `add` copies the list first, which makes ISL
+   * duplicate it on every element. The list takes the context of its first element; an empty
+   * one takes `emptyContext`.
+   *
+   * @param add takes the context, the list and an element; returns the list, or throws if ISL failed, having freed it
+   */
+  def build[A, T](
+      values: IterableOnce[A],
+      element: ListElement[A, T],
+      emptyContext: Ptr,
+      contextOf: T => Ptr,
+      alloc: (Ptr, Int) => Ptr,
+      add: (Ptr, Ptr, T) => Ptr,
+      free: Ptr => Unit
+  ): Ptr =
+    val capacity = values.knownSize
+    val iterator = values.iterator
+    if !iterator.hasNext then alloc(emptyContext, 0)
+    else
+      var value = element.convert(iterator.next())
+      val context = contextOf(value)
+      var list = alloc(context, capacity max 1)
+      var live = true
+      try
+        var more = true
+        while more do
+          live = false
+          list = add(context, list, value)
+          live = true
+          more = iterator.hasNext
+          if more then value = element.convert(iterator.next())
+        list
+      catch
+        case failure: Throwable =>
+          if live then free(list)
+          throw failure

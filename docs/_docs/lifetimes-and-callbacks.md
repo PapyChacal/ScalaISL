@@ -30,8 +30,20 @@ given Ctx = Ctx()
 val domain: Set = makeDomain
 ```
 
-Values supplied to a callback are valid for the duration of that callback and
-need no manual cleanup.
+Values supplied to a callback are ordinary values: they need no manual cleanup,
+and a callback may keep them after it returns. When ISL hands an object over,
+its wrapper takes ISL's reference; when ISL keeps the object, the wrapper takes
+a reference of its own. The one exception is the printer passed to the print
+callbacks of `AstPrintOptions`, which the callback must return.
+
+```scala
+import com.github.papychacal.isl.*
+
+given Ctx = Ctx()
+val pieces = scala.collection.mutable.ListBuffer.empty[BasicSet]
+Set("{ [i] : 0 <= i < 3 or 10 <= i < 13 }").foreachBasicSet(piece => pieces += piece)
+val firstPiece: BasicSet = pieces.head
+```
 
 Contexts are the exception: a `Ctx` is never released. Create one context and
 share it, rather than creating a context per operation.
@@ -56,8 +68,8 @@ val baseStillWorks: Boolean = base.isBounded
 ## Callbacks used only during a call need no handle
 
 Traversal callbacks remain reachable for the duration of the operation. They
-return `IslStat` or `IslBool` when the callback itself needs to signal success,
-failure, or a Boolean decision. Callbacks are ordinary Scala closures: ISL's
+return `Unit`, or `Boolean` when ISL asks for a decision, and throw to report
+failure. Callbacks are ordinary Scala closures: ISL's
 `void *user` argument is used internally to find them, so it does not appear in
 the Scala API.
 
@@ -68,9 +80,14 @@ given Ctx = Ctx()
 val set = Set("{ [i] : 0 <= i < 3 }")
 
 var visited = 0
-set.foreachPoint { _ =>
-  visited += 1
-  IslStat.Ok
+set.foreachPoint(_ => visited += 1)
+
+val tree = AstBuild().nodeFromScheduleMap(UnionMap("{ S[i, j] -> [i, j] : 0 <= i, j < 4 }"))
+var outermost = 0
+// `false` skips the children of the node just visited.
+tree.foreachDescendantTopDown { _ =>
+  outermost += 1
+  false
 }
 ```
 
@@ -86,10 +103,10 @@ of running the callback.
 import com.github.papychacal.isl.*
 
 given Ctx = Ctx()
-val build = AstBuild.apply
+val build = AstBuild()
 
 val registration: CallbackRegistration[AstBuild] =
-  build.setBeforeEachMark((_, _) => IslStat.Ok)
+  build.setBeforeEachMark((_, _) => ())
 
 val configuredBuild: AstBuild = registration.value
 ```

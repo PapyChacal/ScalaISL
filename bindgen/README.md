@@ -54,24 +54,48 @@ portable choice:
 - a Scala Native `CFuncPtr` cannot capture state;
 - GraalVM Native Image must know each upcall target at build time.
 
-libclang drops ownership annotations inside function-pointer types, so callback
-ownership follows ISL's conventions, checked against the ISL 0.28 headers:
+ISL annotates every object parameter of its callbacks. libclang visits the
+parameters of a function-pointer declarator as children of the parameter, or of
+the typedef, declaring it, so `ClangExtractor` reads those annotations as it
+reads a function's own. Every object reaches the closure as an owned wrapper,
+which it may keep:
 
+- a `__isl_take` argument is wrapped as owned: the wrapper takes ISL's
+  reference;
+- a `__isl_keep` argument is copied first, which for ISL's reference-counted
+  objects only increments the count; an unannotated one is treated the same way
+  and reported;
+- an object without a copy function stays borrowed and is reported. The only
+  case in ISL 0.28 is the `isl_printer` of `print_for` and `print_user`, which
+  the closure must return;
 - an object returned by a callback is always `__isl_give`; the closure's result
-  is copied, so ISL and the Scala wrapper each hold a reference;
-- when that result type has a copy function and the first callback argument has
-  the same type (`map`, `map_descendant`, `at_each_domain`), the argument is
-  `__isl_take` and is wrapped as owned;
-- other taken arguments are listed in `CallbackOwnershipRules`; unlisted ones
-  are wrapped as borrowed, which leaks the reference ISL gave up but never frees
-  it twice;
-- a result without a copy function (`isl_printer` in `print_for`) is returned
-  unchanged; the closure must return the printer it received.
+  is copied, so ISL and the Scala wrapper each hold a reference.
 
 A callback that throws must not unwind through C frames. The trampoline records
 the exception, returns ISL's error value (`-1` or `NULL`), and the enclosing
 ScalaISL call rethrows the exception. A callback parameter without a following
 `void *user` is reported as unsupported.
+
+## Lists
+
+An `isl_*_list` class extends `IndexedSeq` of its `get_at` result when it has
+the list functions the Scala class needs: `<list>_get_at`, `<list>_size`,
+`<list>_alloc` and an `<list>_add` that takes both arguments. Otherwise it
+stays an ordinary class. The 15 lists of ISL 0.28 qualify.
+
+- `apply(index)` checks bounds and calls `get_at`; `size` becomes `length`.
+- `foreach`, `map` and `every` are omitted: `Seq.foreach` and `Seq.map` have
+  the same erased signatures, and Scala's versions copy each element once, as
+  ISL's do. `reverse` overrides `Seq.reverse` and returns the list type.
+- `equals` and `hashCode` stay reference identity.
+- The companion gets `from(values: IterableOnce[A])` and an equal `apply`,
+  plus a `given Conversion[IterableOnce[A], List]`; the class is `into`, so
+  every parameter of a list type accepts a Scala collection. `ListElement[A, T]`
+  accepts `T`, its subclasses, and types with a `Conversion` to `T`.
+- `from` threads one owned pointer through `<list>_add` (`NativeList.build`).
+  The public `add` copies the list, so ISL would duplicate it on every
+  element: quadratic. `from` needs a `given Ctx` for an empty collection;
+  otherwise the list takes its first element's context.
 
 ## Inventory baseline
 
