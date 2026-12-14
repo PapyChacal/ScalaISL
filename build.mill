@@ -197,8 +197,11 @@ object `package` extends ScalaModule with IslPublishModule {
     super.generatedSources() ++ Seq(PathRef(bindings().path / "shared"), PathRef(bindings().path / "jvm"))
   }
 
+  /** Hand-written JVM resources: GraalVM Native Image's class initialization settings. */
+  def jvmResources = Task.Source(moduleDir / "resources-jvm")
+
   def resources = Task {
-    super.resources() ++ nativeResources() ++ Seq(PathRef(bindings().path / "jvm-resources"))
+    super.resources() ++ nativeResources() ++ Seq(jvmResources(), PathRef(bindings().path / "jvm-resources"))
   }
 
   def munit = mvn"org.scalameta::munit::1.3.6"
@@ -242,6 +245,19 @@ object `package` extends ScalaModule with IslPublishModule {
    * the metadata ScalaISL ships in its jar, as a consumer's image would.
    */
   object graal extends ScalaModule with NativeImageModule {
+    /**
+     * The same tests in an image that initializes every class at build time, as some applications do.
+     * ScalaISL's `native-image.properties` must keep its own classes at run time.
+     */
+    object buildTimeInit extends ScalaModule with NativeImageModule {
+      override def scalaVersion = build.scalaVersion()
+      override def jvmVersion = graal.jvmVersion()
+      override def moduleDeps = Seq(graal)
+      override def mainClass = graal.mainClass()
+      override def forkArgs = build.forkArgs()
+      override def nativeImageOptions = Task { graal.nativeImageOptions() ++ Seq("--initialize-at-build-time") }
+    }
+
     override def scalaVersion = build.scalaVersion()
     override def jvmVersion = "graalvm-community:25"
     override def moduleDeps = Seq(build.test)

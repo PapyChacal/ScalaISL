@@ -1,8 +1,11 @@
 package com.github.papychacal.isl
 
+import scala.util.boundary
+import scala.util.boundary.break
+
 /** Callbacks of every native shape, and their failure paths, through real ISL calls. */
 class CallbackSuite extends IslSuite:
-  private def values(list: ValList): List[Long] = (0 until list.size).map(list.at(_).numSi).toList
+  private def values(list: ValList): List[Long] = list.map(_.numSi).toList
 
   private def valList(elements: Long*)(using Ctx): ValList =
     elements.tail.foldLeft(ValList(Val(elements.head)))((list, element) => list.add(Val(element)))
@@ -14,21 +17,14 @@ class CallbackSuite extends IslSuite:
     val inner = Set("{ [j] : 0 <= j < 4 }")
     var pairs = 0
     outer.foreachPoint { _ =>
-      inner.foreachPoint { _ =>
-        pairs += 1
-        IslStat.Ok
-      }
-      IslStat.Ok
+      inner.foreachPoint(_ => pairs += 1)
     }
     assertEquals(pairs, 12)
   }
 
   islTest("an ISL error inside a callback reaches the caller as that error") {
     val error = intercept[IslError](
-      Set("{ [i] : 0 <= i < 3 }").foreachPoint { _ =>
-        Set("not a set")
-        IslStat.Ok
-      }
+      Set("{ [i] : 0 <= i < 3 }").foreachPoint(_ => Set("not a set"))
     )
     assertEquals(error.nativeSymbol, "isl_set_read_from_str")
     assertEquals(error.kind, IslErrorKind.Invalid)
@@ -46,80 +42,122 @@ class CallbackSuite extends IslSuite:
 
   islTest("a callback receiving an enum value") {
     // ISL reports only operations printed through macros: min, max and fdiv_q.
-    val tree = AstBuild.apply.nodeFromScheduleMap(UnionMap("{ S[i, j] -> [i, j] : 0 <= i < 10 and 0 <= j <= i and j < 5 }"))
+    val tree = AstBuild().nodeFromScheduleMap(UnionMap("{ S[i, j] -> [i, j] : 0 <= i < 10 and 0 <= j <= i and j < 5 }"))
     val seen = List.newBuilder[AstExprOpType]
-    tree.foreachAstExprOpType { opType =>
-      seen += opType
-      IslStat.Ok
+    tree.foreachAstExprOpType(opType => seen += opType)
+    assertEquals(seen.result(), List(AstExprOpType.Min))
+  }
+
+  islTest("boundary and break stop a traversal early and return a value") {
+    var visited = 0
+    val firstAboveFive: Option[Long] = boundary {
+      Set("{ [i] : 0 <= i < 100 }").foreachPoint { point =>
+        visited += 1
+        if coordinate(point, 0) > 5 then break(Some(coordinate(point, 0)))
+      }
+      None
     }
-    assertEquals(seen.result(), List(AstExprOpType.IslAstExprOpMin))
+    assertEquals(firstAboveFive, Some(6L))
+    assertEquals(visited, 7)
+    // Stopping leaves no error behind: the context and later callbacks work as usual.
+    assertEquals(points(Set("{ [i] : 0 <= i < 3 }"))(coordinate(_, 0)), List(0L, 1L, 2L))
+  }
+
+  islTest("break also leaves a Boolean callback") {
+    var tested = 0
+    val result: String = boundary {
+      UnionSet("{ A[i] : i = 1; B[i] : i = 2; C[i] : i = 3 }").everySet { _ =>
+        tested += 1
+        if tested == 2 then break("stopped")
+        true
+      }
+      "not stopped"
+    }
+    assertEquals(result, "stopped")
+    assertEquals(tested, 2)
+  }
+
+  islTest("a Boolean callback result is a decision: false skips the children of an AST node") {
+    val tree = AstBuild().nodeFromScheduleMap(UnionMap("{ S[i, j] -> [i, j] : 0 <= i < 4 and 0 <= j < 4 }"))
+    def visit(descend: Boolean): List[AstNodeType] =
+      val seen = List.newBuilder[AstNodeType]
+      tree.foreachDescendantTopDown { node =>
+        seen += node.`type`
+        descend
+      }
+      seen.result()
+    assertEquals(visit(descend = true), List(AstNodeType.For, AstNodeType.For, AstNodeType.User))
+    assertEquals(visit(descend = false), List(AstNodeType.For))
   }
 
   islTest("a callback returning a Boolean decision") {
-    val list = valList(1, 2, 3)
-    assert(list.every(value => if value.numSi > 0 then IslBool.True else IslBool.False))
-    assert(!list.every(value => if value.numSi > 1 then IslBool.True else IslBool.False))
+    val union = UnionSet("{ A[i] : 0 <= i < 3; B[j] : 0 <= j < 2 }")
+    assert(union.everySet(set => !set.isEmpty))
+    assert(!union.everySet(_.toString.startsWith("{ A")))
   }
 
+  /** A `for` loop over `i` around one user statement: two AST nodes. */
+  private def loop(using Ctx): AstNode = AstBuild().nodeFromScheduleMap(UnionMap("{ S[i] -> [i] : 0 <= i < 4 }"))
+
   islTest("a callback returning new objects transfers them to ISL") {
-    val list = valList(1, 2, 3)
-    val mapped = list.map(_.add(Val(10)))
+    val tree = loop
+    val mapped = tree.mapDescendantBottomUp(_.setAnnotation(Id("visited")))
     collectGarbage()
     Set("{ [i] : 0 <= i < 2 }").isEmpty // runs queued releases
-    assertEquals(values(mapped), List(11L, 12L, 13L))
-    assertEquals(values(list), List(1L, 2L, 3L))
+    assertEquals(mapped.annotation.map(_.name), Some("visited"))
+    assertEquals(tree.annotation, None)
   }
 
   islTest("a callback returning its argument keeps it valid on both sides") {
-    val list = valList(4, 5, 6)
-    val mapped = list.map(identity)
+    val tree = loop
+    val mapped = tree.mapDescendantBottomUp(identity)
     collectGarbage()
     Set("{ [i] : 0 <= i < 2 }").isEmpty
-    assertEquals(values(mapped), List(4L, 5L, 6L))
+    assertEquals(mapped.toString, tree.toString)
   }
 
   islTest("objects received by a mapping callback can be retained after the call") {
-    val retained = List.newBuilder[Val]
-    valList(7, 8).map { value =>
-      retained += value
-      value
+    val retained = List.newBuilder[AstNode]
+    loop.mapDescendantBottomUp { node =>
+      retained += node
+      node
     }
     collectGarbage()
     Set("{ [i] : 0 <= i < 2 }").isEmpty
-    assertEquals(retained.result().map(_.numSi), List(7L, 8L))
+    assertEquals(retained.result().map(_.`type`), List(AstNodeType.User, AstNodeType.For))
   }
 
   islTest("an exception in an object-returning callback reaches the caller") {
-    val failure = IllegalArgumentException("no value")
-    val list = valList(1, 2, 3)
-    val thrown = intercept[IllegalArgumentException](list.map(_ => throw failure))
+    val failure = IllegalArgumentException("no node")
+    val tree = loop
+    val thrown = intercept[IllegalArgumentException](tree.mapDescendantBottomUp(_ => throw failure))
     assert(thrown eq failure)
-    assertEquals(values(list), List(1L, 2L, 3L))
+    assertEquals(tree.`type`, AstNodeType.For)
   }
 
   islTest("two callbacks in one call each reach their own closure") {
     val list = valList(3, 1, 2)
     val separate = List.newBuilder[List[Long]]
-    list.foreachScc((_, _) => IslBool.False, component => { separate += values(component); IslStat.Ok })
+    list.foreachScc((_, _) => false, component => separate += values(component))
     assertEquals(separate.result().flatten.sorted, List(1L, 2L, 3L))
     assertEquals(separate.result().map(_.size), List(1, 1, 1))
 
     val together = List.newBuilder[List[Long]]
-    list.foreachScc((_, _) => IslBool.True, component => { together += values(component); IslStat.Ok })
+    list.foreachScc((_, _) => true, component => together += values(component))
     assertEquals(together.result().map(_.sorted), List(List(1L, 2L, 3L)))
   }
 
   islTest("an exception in the first of two callbacks reaches the caller") {
     val failure = IllegalStateException("follows")
     val thrown = intercept[IllegalStateException](
-      valList(1, 2).foreachScc((_, _) => throw failure, _ => IslStat.Ok)
+      valList(1, 2).foreachScc((_, _) => throw failure, _ => ())
     )
     assert(thrown eq failure)
   }
 
   islTest("a persistent callback runs during a later call and may return its argument") {
     var domains = 0
-    val registration = AstBuild.apply.setAtEachDomain { (node, _) =>
+    val registration = AstBuild().setAtEachDomain { (node, _) =>
       domains += 1
       node
     }
@@ -132,13 +170,13 @@ class CallbackSuite extends IslSuite:
 
   islTest("an exception in a persistent callback reaches the call that invoked it") {
     val failure = IllegalStateException("domain")
-    val registration = AstBuild.apply.setAtEachDomain((_, _) => throw failure)
+    val registration = AstBuild().setAtEachDomain((_, _) => throw failure)
     val thrown = intercept[IllegalStateException](registration.value.nodeFromScheduleMap(UnionMap(schedule)))
     assert(thrown eq failure)
   }
 
   islTest("a persistent callback whose registration was collected fails cleanly") {
-    def configure(): AstBuild = AstBuild.apply.setAtEachDomain((node, _) => node).value
+    def configure(): AstBuild = AstBuild().setAtEachDomain((node, _) => node).value
     val build = configure()
     var failure: Option[IllegalStateException] = None
     eventually(

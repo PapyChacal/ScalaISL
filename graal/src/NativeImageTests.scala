@@ -5,11 +5,16 @@ import org.junit.runner.JUnitCore
 /** Runs the test suites with JUnit; built as a GraalVM native executable by `graal.nativeImage`. */
 object NativeImageTests:
   private val suites: Seq[Class[?]] = Seq(
+    classOf[ApiSuite],
     classOf[CallbackSuite],
+    classOf[ConversionSuite],
     classOf[EqualitySuite],
     classOf[ErrorSuite],
+    classOf[HierarchySuite],
+    classOf[IdSuite],
     classOf[InteropSuite],
     classOf[LifetimeSuite],
+    classOf[ListSuite],
     classOf[RuntimeSuite],
     classOf[SetSuite]
   )

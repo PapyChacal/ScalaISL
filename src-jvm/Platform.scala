@@ -77,6 +77,12 @@ private[isl] object NativeLibrary:
     try string(pointer)
     finally if pointer.address != 0L then freeHandle.invokeExact(pointer): Unit
 
+/** The free function ISL calls for an identifier carrying a Scala value; see `UserData`. */
+private[isl] object UserDataRelease:
+  def release(user: MemorySegment): Unit = com.github.papychacal.isl.UserData.release(user)
+
+  lazy val pointer: Ptr = NativeLibrary.upcall(this, "release", FunctionDescriptor.ofVoid(ADDRESS))
+
 /** The ISL error functions used by the runtime, linked independently of the generated layer. */
 private[isl] object RuntimeLibrary:
   private lazy val lastError = NativeLibrary.downcall("isl_ctx_last_error", FunctionDescriptor.of(JAVA_INT, ADDRESS))

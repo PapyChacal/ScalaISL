@@ -18,7 +18,8 @@ final class ClangExtractor(includeDirs: Seq[Path], projectRoot: Path):
     "__isl_export=__attribute__((annotate(\"isl_export\")))",
     "__isl_overload=__attribute__((annotate(\"isl_overload\"))) __attribute__((annotate(\"isl_export\")))",
     "__isl_constructor=__attribute__((annotate(\"isl_constructor\"))) __attribute__((annotate(\"isl_export\")))",
-    "__isl_subclass(super)=__attribute__((annotate(\"isl_subclass(" + "#super" + ")\"))) __attribute__((annotate(\"isl_export\")))"
+    // Adjacent string literals concatenate, so the annotation names the superclass: isl_subclass(isl_ast_expr).
+    "__isl_subclass(super)=__attribute__((annotate(\"isl_subclass(\" #super \")\"))) __attribute__((annotate(\"isl_export\")))"
   )
 
   def extractHeader(header: Path): IslModel =
@@ -59,11 +60,13 @@ final class ClangExtractor(includeDirs: Seq[Path], projectRoot: Path):
       clang_disposeIndex(index)
 
   private def collect(tu: CXTranslationUnit, onlyIslSymbols: Boolean, mainFileOnly: Boolean): IslModel =
-    val annotations = mutable.Map.empty[Int, mutable.Set[String]]
+    // Ordered: the order of `__isl_subclass` supertypes breaks ties between forwarded methods.
+    val annotations = mutable.Map.empty[Int, mutable.LinkedHashSet[String]]
     val enumValues = mutable.Map.empty[Int, mutable.ArrayBuffer[EnumValue]]
     val functions = mutable.LinkedHashMap.empty[String, FunctionDecl]
     val enums = mutable.LinkedHashMap.empty[String, EnumDecl]
     val typedefs = mutable.LinkedHashMap.empty[String, TypedefDecl]
+    val supertypes = mutable.LinkedHashMap.empty[String, mutable.LinkedHashSet[String]]
 
     val metadataVisitor = new CXCursorVisitor:
       override def call(cursor: CXCursor, parent: CXCursor, data: CXClientData): Int =
@@ -72,7 +75,7 @@ final class ClangExtractor(includeDirs: Seq[Path], projectRoot: Path):
         val kind = clang_getCursorKind(cursor)
         val name = cxString(clang_getCursorSpelling(cursor))
         if kind == CXCursor_AnnotateAttr then
-          annotations.getOrElseUpdate(clang_hashCursor(parent), mutable.Set.empty) += name
+          annotations.getOrElseUpdate(clang_hashCursor(parent), mutable.LinkedHashSet.empty) += name
         else if kind == CXCursor_EnumConstantDecl then
           enumValues.getOrElseUpdate(clang_hashCursor(parent), mutable.ArrayBuffer.empty) +=
             EnumValue(name, clang_getEnumConstantDeclValue(cursor), rawComment(cursor))
@@ -99,6 +102,10 @@ final class ClangExtractor(includeDirs: Seq[Path], projectRoot: Path):
               return CXChildVisit_Continue
             case CXCursor_EnumDecl =>
               readEnum(cursor, enumValues).foreach(e => enums.getOrElseUpdate(e.name, e))
+            // `struct __isl_subclass(isl_union_set) isl_set;`: a set is usable as a union set.
+            case CXCursor_StructDecl if name.startsWith("isl_") =>
+              annotations.get(clang_hashCursor(cursor)).iterator.flatten.collect { case Model.SubclassAnnotation(base) => base }
+                .foreach(base => supertypes.getOrElseUpdate(name, mutable.LinkedHashSet.empty) += base)
             case CXCursor_TypedefDecl if name.startsWith("isl_") =>
               typedefs.getOrElseUpdate(name, TypedefDecl(
                 name,
@@ -110,24 +117,27 @@ final class ClangExtractor(includeDirs: Seq[Path], projectRoot: Path):
         CXChildVisit_Recurse
 
     clang_visitChildren(clang_getTranslationUnitCursor(tu), declarationVisitor, null)
-    IslModel(functions.values.toVector, enums.values.toVector, typedefs.values.toVector, diagnostics(tu))
+    IslModel(functions.values.toVector, enums.values.toVector, typedefs.values.toVector, diagnostics(tu),
+      supertypes = supertypes.view.mapValues(_.toVector).toMap)
 
   private def readFunction(
       cursor: CXCursor,
-      annotationsByCursor: mutable.Map[Int, mutable.Set[String]]
+      annotationsByCursor: mutable.Map[Int, mutable.LinkedHashSet[String]]
   ): FunctionDecl =
     val annotations = annotationsByCursor.get(clang_hashCursor(cursor)).fold(Set.empty[String])(_.toSet)
     val count = clang_Cursor_getNumArguments(cursor)
     val parameters = Vector.tabulate(math.max(0, count)) { index =>
       val argument = clang_Cursor_getArgument(cursor, index)
       val argumentAnnotations = annotationsByCursor.get(clang_hashCursor(argument)).fold(Set.empty[String])(_.toSet)
+      val cType = readType(clang_getCursorType(argument))
       Parameter(
         cxString(clang_getCursorSpelling(argument)) match
           case "" => s"arg${index + 1}"
           case value => value,
-        readType(clang_getCursorType(argument)),
+        cType,
         Model.annotationOwnership(argumentAnnotations),
-        argumentAnnotations
+        argumentAnnotations,
+        if cType.isCallback then callbackOwnership(argument, annotationsByCursor) else Vector.empty
       )
     }
     FunctionDecl(
@@ -140,6 +150,29 @@ final class ClangExtractor(includeDirs: Seq[Path], projectRoot: Path):
       sourceLocation(cursor),
       clang_isCursorDefinition(cursor) != 0
     )
+
+  /**
+   * The ownership annotations of a callback's own parameters. libclang visits the parameters of a function-pointer
+   * declarator as children of the parameter declaring it, or of the typedef naming its type.
+   * Annotations are read during the visit: a cursor is only valid while its callback runs.
+   */
+  private def callbackOwnership(
+      argument: CXCursor,
+      annotationsByCursor: mutable.Map[Int, mutable.LinkedHashSet[String]]
+  ): Vector[Option[Ownership]] =
+    val found = mutable.ArrayBuffer.empty[Option[Ownership]]
+    val visitor = new CXCursorVisitor:
+      override def call(child: CXCursor, parent: CXCursor, data: CXClientData): Int =
+        if clang_getCursorKind(child) == CXCursor_ParmDecl then
+          found += Model.annotationOwnership(annotationsByCursor.get(clang_hashCursor(child)).fold(Set.empty[String])(_.toSet))
+        CXChildVisit_Continue
+    try
+      clang_visitChildren(argument, visitor, null)
+      if found.isEmpty then
+        val declaration = clang_getTypeDeclaration(clang_getCursorType(argument))
+        if clang_getCursorKind(declaration) == CXCursor_TypedefDecl then clang_visitChildren(declaration, visitor, null)
+      found.toVector
+    finally visitor.close()
 
   private def readEnum(
       cursor: CXCursor,

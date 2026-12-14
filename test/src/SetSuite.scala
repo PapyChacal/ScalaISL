@@ -14,7 +14,7 @@ class SetSuite extends IslSuite:
     assert(!set.isEmpty)
     assert(Set("{ [i] : i > 0 and i < 0 }").isEmpty)
     assert(!Set("{ [i] : i >= 0 }").isBounded)
-    assertEquals(set.dim(DimType.IslDimSet), 2)
+    assertEquals(set.dim(DimType.Set), 2)
     assertEquals(set.countVal.numSi, 20L)
   }
 

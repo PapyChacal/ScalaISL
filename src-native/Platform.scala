@@ -2,7 +2,7 @@ package com.github.papychacal.isl.unsafe
 
 import scala.scalanative.libc.stdlib
 import scala.scalanative.runtime.{fromRawPtr, toRawPtr, Intrinsics}
-import scala.scalanative.unsafe.{extern, fromCString, toCString, CInt, CString, Zone}
+import scala.scalanative.unsafe.{extern, fromCString, toCString, CFuncPtr, CFuncPtr1, CInt, CString, Zone}
 
 /** An untyped native address: `MemorySegment` on the JVM, `Ptr[Byte]` on Scala Native. */
 type Ptr = scala.scalanative.unsafe.Ptr[Byte]
@@ -47,6 +47,12 @@ private object RuntimeExtern:
   def isl_ctx_last_error_line(ctx: Ptr): CInt = extern
   def isl_ctx_reset_error(ctx: Ptr): Unit = extern
   def isl_options_set_on_error(ctx: Ptr, value: CInt): CInt = extern
+
+/** The free function ISL calls for an identifier carrying a Scala value; see `UserData`. */
+private[isl] object UserDataRelease:
+  val pointer: Ptr = CFuncPtr.toPtr(
+    CFuncPtr1.fromScalaFunction[Ptr, Unit]((user: Ptr) => com.github.papychacal.isl.UserData.release(user))
+  ).asInstanceOf[Ptr]
 
 /** The ISL error functions used by the runtime, linked independently of the generated layer. */
 private[isl] object RuntimeLibrary:
