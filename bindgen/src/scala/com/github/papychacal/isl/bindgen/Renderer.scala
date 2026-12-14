@@ -60,7 +60,8 @@ object ScalaRenderer:
         RenderedFile(s"${Layout.shared}/api.scala", api),
         RenderedFile(s"${Layout.jvm}/unsafe.scala", renderJvmUnsafe(rawFunctions, shapes.values.toVector.distinct, functionParts)),
         RenderedFile(s"${Layout.native}/unsafe.scala", renderNativeUnsafe(rawFunctions, shapes.values.toVector.distinct, functionParts)),
-        RenderedFile(Layout.metadata, renderNativeImageMetadata(rawFunctions, shapes.values.toVector.distinct))
+        RenderedFile(Layout.metadata, renderNativeImageMetadata(rawFunctions, shapes.values.toVector.distinct,
+          userData = UserDataFunctions.find(rawFunctions.map(_.function)).nonEmpty))
       ),
       diagnostics.toVector.sorted
     )
@@ -307,8 +308,17 @@ object ScalaRenderer:
    * downcall and upcall signature. It must also keep the bundled library resource
    * and the trampoline methods targeted by upcalls.
    */
-  private def renderNativeImageMetadata(functions: Vector[RawFunction], shapes: Vector[Shape]): String =
+  private def renderNativeImageMetadata(functions: Vector[RawFunction], shapes: Vector[Shape], userData: Boolean): String =
     val trampolineClass = "com.github.papychacal.isl.unsafe.Trampolines$"
+    // The free function of identifiers carrying a Scala value: `void (*)(void *)`, hand-written in `UserDataRelease`.
+    val userDataUpcall = Option.when(userData)(("Unit", Vector("Ptr")))
+    val userDataReflection = Option.when(userData)(
+      s"""    {
+         |      "type": "com.github.papychacal.isl.unsafe.UserDataRelease$$",
+         |      "methods": [
+         |        { "name": "release", "parameterTypes": ${jsonStrings(Seq(jvmClassName("Ptr")))} }
+         |      ]
+         |    }""".stripMargin)
     val free = ("Unit", Vector("Ptr"))
     val downcalls = (functions.map(raw => (raw.result, raw.parameters.map(_._2))) :+ free)
       .map((result, parameters) => (metadataType(result), parameters.map(metadataType)))
@@ -317,7 +327,8 @@ object ScalaRenderer:
         s"""      { "returnType": "$result", "parameterTypes": ${jsonStrings(parameters)} }""")
     val sortedShapes = shapes.sortBy(_.index)
     // Plain upcall signatures: GraalVM 25.0 ignores the newer "directUpcalls" form.
-    val upcalls = sortedShapes.map(shape => (metadataType(shape.result), shape.parameters.map(metadataType))).distinct
+    val upcalls = (sortedShapes.map(shape => (shape.result, shape.parameters)) ++ userDataUpcall)
+      .map((result, parameters) => (metadataType(result), parameters.map(metadataType))).distinct
       .map((result, parameters) =>
         s"""      { "returnType": "$result", "parameterTypes": ${jsonStrings(parameters)} }""")
     val methods = sortedShapes.map { shape =>
@@ -333,7 +344,7 @@ object ScalaRenderer:
        |      "methods": [
        |${methods.mkString(",\n")}
        |      ]
-       |    }
+       |    }${userDataReflection.fold("")(",\n" + _)}
        |  ],
        |  "foreign": {
        |    "downcalls": [
@@ -357,11 +368,13 @@ object ScalaRenderer:
 
   private def renderApi(
       model: IslModel,
-      functions: Vector[FunctionDecl],
+      allFunctions: Vector[FunctionDecl],
       shapes: Map[String, Shape],
       functionParts: Map[String, Int],
       diagnostics: mutable.ArrayBuffer[String]
   ): String =
+    val userData = UserDataFunctions.find(allFunctions)
+    val functions = allFunctions.filterNot(f => userData.exists(_.replaced.contains(f.name)))
     val objectTypes = model.objectTypes.toVector.sorted
     val freeFunctions = functions.filter(f => f.name.endsWith("_free") && f.parameters.size == 1)
       .flatMap(f => Model.objectType(f.parameters.head.cType).map(_ -> f)).toMap
@@ -420,7 +433,8 @@ object ScalaRenderer:
              |""".stripMargin
         }
       val listFactories = lists.get(cls).map(renderListFactories(cls, _, functionParts, contextGetters)).getOrElse("")
-      cls -> (instanceMethods, companionMethods.map(_.code).mkString + exactConversions.mkString + listFactories)
+      val userDataConstructor = userData.filter(_.owner == cls).map(_.renderConstructor(functionParts)).getOrElse("")
+      cls -> (instanceMethods, companionMethods.map(_.code).mkString + exactConversions.mkString + listFactories + userDataConstructor)
     }.toMap
 
     // A subtype offers every method of its supertypes, as ISL's C++ bindings do: `point.union(unionSet)` converts the
@@ -464,7 +478,8 @@ object ScalaRenderer:
             None
       }.getOrElse("")
       val listMembers = lists.get(cls).map(list => renderListMembers(ownMethods, list)).getOrElse("")
-      val classBody = copyMethod + instanceMethods + listMembers + Patterns.members.getOrElse(cls, "")
+      val userDataGetter = userData.filter(_.owner == cls).map(_.renderGetter(functionParts)).getOrElse("")
+      val classBody = copyMethod + instanceMethods + listMembers + userDataGetter + Patterns.members.getOrElse(cls, "")
       val classDefinition =
         // `into`: wherever a value of this class is expected, its subtypes (or, for a list, Scala collections)
         // convert to it without a feature warning.
@@ -581,6 +596,48 @@ object ScalaRenderer:
         if contextGetters.contains(element)
       yield cls -> ListType(element, size, getAt, alloc, add, copyElement, free)
     }.toMap
+
+  /**
+   * The functions behind an identifier's user pointer. ISL's C++ bindings store a `std::any` there and free it
+   * through `isl_id_set_free_user`; the Scala API stores any Scala value the same way, through `UserData`.
+   * The four functions are replaced: the first two expose the raw pointer, the last two a function pointer.
+   */
+  private final case class UserDataFunctions(alloc: FunctionDecl, getUser: FunctionDecl, setFreeUser: FunctionDecl,
+      getFreeUser: FunctionDecl):
+    val owner = "isl_id"
+    def replaced: Set[String] = Set(alloc.name, getUser.name, setFreeUser.name, getFreeUser.name)
+    private def native(function: FunctionDecl, functionParts: Map[String, Int]) =
+      s"${nativeLibrary(function.name, functionParts)}.${scalaIdentifier(function.name)}"
+
+    def renderGetter(functionParts: Map[String, Int]): String =
+      s"""  /**
+         |   * The Scala value attached by `Id(name, user)`. Identifiers parsed from text or made by ISL carry none,
+         |   * and neither do those whose user pointer was set by C code.
+         |   */
+         |  def user: Option[Any] =
+         |    UserData.get(${native(getFreeUser, functionParts)}(handle.pointer), ${native(getUser, functionParts)}(handle.pointer))
+         |""".stripMargin
+
+    def renderConstructor(functionParts: Map[String, Int]): String =
+      s"""  /**
+         |   * An identifier named `name` carrying the Scala value `user`, read back by `user`.
+         |   *
+         |   * ISL keeps the value until it frees the identifier. Native symbols: `${alloc.name}`, `${setFreeUser.name}`.
+         |   */
+         |  def apply(name: String, user: Any)(using ctx: Ctx): Id = Id.owned(UserData.attach(user,
+         |    key => NativeCall.requiredPointer(ctx.handle.pointer, "${alloc.name}")(${native(alloc, functionParts)}(ctx.handle.pointer, name, key)),
+         |    (id, free) => NativeCall.requiredPointer(ctx.handle.pointer, "${setFreeUser.name}")(${native(setFreeUser, functionParts)}(id, free))))
+         |""".stripMargin
+
+  private object UserDataFunctions:
+    def find(functions: Vector[FunctionDecl]): Option[UserDataFunctions] =
+      val byName = functions.map(f => f.name -> f).toMap
+      for
+        alloc <- byName.get("isl_id_alloc")
+        getUser <- byName.get("isl_id_get_user")
+        setFreeUser <- byName.get("isl_id_set_free_user")
+        getFreeUser <- byName.get("isl_id_get_free_user")
+      yield UserDataFunctions(alloc, getUser, setFreeUser, getFreeUser)
 
   /** `apply(index)`, which `IndexedSeq` requires, and identity equality, which `Seq` would replace. */
   private def renderListMembers(ownMethods: Vector[RenderedMethod], list: ListType): String =

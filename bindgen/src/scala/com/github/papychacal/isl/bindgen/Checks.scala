@@ -93,6 +93,7 @@ object Checks:
     checkHierarchy(model, rendered, api)
     checkConversions(model, rendered, api)
     checkLists(api)
+    checkUserData(rendered, api, metadata)
 
     val formatted = ScaladocFormatter.format(Seq("first paragraph\n\ncode */ fragment"))
     assert(formatted.contains("first paragraph"))
@@ -132,6 +133,22 @@ object Checks:
       val body = api.substring(start, api.indexOf(s"\nobject $className", start))
       assert(definition(body, "  def size: Int").contains(s"${cName}_size"), className)
       assert(!body.contains("def length"), className)
+
+  /** The isl_id fixture: the user pointer carries a Scala value, as in ISL's C++ bindings. */
+  private def checkUserData(rendered: RenderingResult, api: String, metadata: String): Unit =
+    val getter = definition(api, "  def user: Option[Any] =")
+    assert(getter.contains("UserData.get(") && getter.contains("isl_id_get_free_user(handle.pointer)") &&
+      getter.contains("isl_id_get_user(handle.pointer)"))
+    val constructor = definition(api, "  def apply(name: String, user: Any)(using ctx: Ctx): Id = Id.owned(UserData.attach(user,")
+    assert(constructor.contains("isl_id_alloc(ctx.handle.pointer, name, key)"))
+    assert(constructor.contains("isl_id_set_free_user(id, free)"))
+    // The raw pointer and the free function stay out of the API, and are not reported as unsupported.
+    assert(!api.contains("user: Ptr") && !api.contains("def user: Ptr") && !api.contains("islIdAlloc"))
+    assert(!rendered.diagnostics.exists(_.contains("isl_id_")))
+    // Native Image must know the free function: an upcall `void (*)(void *)` to `UserDataRelease.release`.
+    assert(metadata.contains("\"type\": \"com.github.papychacal.isl.unsafe.UserDataRelease$\""))
+    assert(metadata.contains("""{ "name": "release", "parameterTypes": ["java.lang.foreign.MemorySegment"] }"""))
+    assert(metadata.contains("""{ "returnType": "void", "parameterTypes": ["void*"] }"""))
 
   /** The text of the generated definition starting with `signature`, up to the next member. */
   private def definition(source: String, signature: String): String =
@@ -282,9 +299,10 @@ object Checks:
     val foreachStub = stub.findFirstMatchIn(definition(api, "def foreach(")).map(_.group(1))
     assert(foreachStub.nonEmpty)
     assert(foreachStub == stub.findFirstMatchIn(definition(api, "def foreachEmpty(")).map(_.group(1)))
-    // Usable signatures: (fixture, user) -> int and (fixture, user) -> fixture.
-    assert(jvm.contains("def invoke2(") && !jvm.contains("def invoke3("), "expected exactly two trampolines")
-    assert(native.contains("val shape2: Ptr") && !native.contains("val shape3: Ptr"))
+    // Usable signatures: (fixture, user) -> int, (fixture, user) -> fixture, and the (user) -> void of
+    // isl_id_set_free_user.
+    assert(jvm.contains("def invoke3(") && !jvm.contains("def invoke4("), "expected exactly three trampolines")
+    assert(native.contains("val shape3: Ptr") && !native.contains("val shape4: Ptr"))
 
     // Callback argument ownership comes from the annotations inside the function-pointer type.
     val pairCallback = model.functions.find(_.name == "isl_fixture_foreach_pair").get.parameters
@@ -338,6 +356,8 @@ object Checks:
     val (downcallPart, upcallPart) = metadata.splitAt(metadata.indexOf("\"upcalls\""))
     val signatures = (part: String) => part.linesIterator.filter(_.contains("\"returnType\"")).toVector
     assert(signatures(downcallPart).distinct == signatures(downcallPart), downcallPart)
-    assert(signatures(upcallPart).size == 2, upcallPart)
+    // Three trampoline signatures; the identifiers' free function shares the third, void (*)(void *).
+    assert(signatures(upcallPart).size == 3, upcallPart)
+    assert(signatures(upcallPart).distinct == signatures(upcallPart), upcallPart)
     assert(downcallPart.contains("{ \"returnType\": \"void\", \"parameterTypes\": [\"void*\"] }"))
     assert(metadata.contains("{ \"name\": \"invoke1\", \"parameterTypes\": [\"java.lang.foreign.MemorySegment\", \"java.lang.foreign.MemorySegment\"] }"))

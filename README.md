@@ -16,6 +16,7 @@ This project is in an **experimental state**, is **not intended for serious or p
 - Generated Scaladoc recovered from ISL headers and implementation files.
 - Callbacks as plain Scala closures; an exception thrown by a callback is rethrown by the ISL call.
 - ISL lists as Scala `IndexedSeq`s; Scala collections convert to ISL lists.
+- Identifiers carrying any Scala value, as ISL's C++ bindings do with `std::any`.
 - A Scala 3/libclang binding generator.
 - One public API on three platforms: the JVM, GraalVM Native Image, and Scala Native.
 
@@ -33,7 +34,11 @@ This project is in an **experimental state**, is **not intended for serious or p
 - **GraalVM Native Image**: the jar ships
   `META-INF/native-image/io.github.papychacal/scalaisl/reachability-metadata.json`,
   generated with the bindings. It registers every FFM downcall and upcall
-  signature, the callback trampolines, and the bundled library.
+  signature, the callback trampolines, and the bundled library. Its
+  `native-image.properties` initializes two classes at run time: the one
+  holding the `Cleaner` thread and the one holding the FFM linker. Images built
+  with `--initialize-at-build-time` need no exemption for ScalaISL, and every
+  other ScalaISL class may be initialized at build time.
 - **Scala Native**: the raw layer is `@extern` declarations. The jar ships
   ISL's C sources under `scala-native/`, which Scala Native compiles and links
   into the application like its own native code. An application's first link

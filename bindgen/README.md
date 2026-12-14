@@ -97,6 +97,16 @@ stays an ordinary class. The 15 lists of ISL 0.28 qualify.
   element: quadratic. `from` needs a `given Ctx` for an empty collection;
   otherwise the list takes its first element's context.
 
+## Identifier user data
+
+`isl_id_alloc`, `isl_id_get_user`, `isl_id_set_free_user` and
+`isl_id_get_free_user` are replaced by `Id(name, user: Any)` and
+`id.user: Option[Any]`, as ISL's C++ bindings replace them with `std::any`.
+The user pointer holds a key into `UserData`; the free function is the
+hand-written `UserDataRelease`, one upcall registered in the Native Image
+metadata. `user` returns `None` unless that free function is installed, so a
+pointer set by C code is never read as a key.
+
 ## Inventory baseline
 
 The ISL 0.28 headers contain 2,868 `isl_*` function declarations. The new raw

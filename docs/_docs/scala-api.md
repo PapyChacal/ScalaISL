@@ -243,6 +243,24 @@ val call = AstExpr.fromId(Id("f")).call(Vector(AstExpr.fromVal(Val(1))))
 Lists keep reference equality, like every ISL object, rather than `Seq`'s
 elementwise equality.
 
+## Identifiers carry Scala values
+
+`Id(name, user)` attaches any Scala value to an identifier, as ISL's C++
+bindings attach a `std::any`. `id.user` returns it, or `None` for identifiers
+parsed by `Id(str)`, made by ISL (such as the iterators of generated loops), or
+whose user pointer was set by C code. The value travels with the identifier
+through ISL objects and stays reachable until ISL frees the identifier.
+
+```scala
+import com.github.papychacal.isl.*
+
+final case class Statement(name: String, depth: Int)
+
+given Ctx = Ctx()
+val domain = Set("{ [i] : 0 <= i < 10 }").setTupleId(Id("S0", Statement("S0", 1)))
+val statement: Option[Statement] = domain.tupleId.user.collect { case s: Statement => s }
+```
+
 ## AST and schedule nodes are class hierarchies
 
 ISL tells the kinds of AST expressions, AST nodes and schedule nodes apart at

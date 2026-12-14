@@ -4,18 +4,19 @@ import com.github.papychacal.isl.unsafe.Pointers
 
 /** Values crossing the native boundary: pointers and C strings. */
 class InteropSuite extends IslSuite:
-  islTest("a null user pointer reaches ISL as the null address") {
-    // FFM rejects a null MemorySegment; the raw layer maps it.
-    assert(Pointers.isNull(Id("x", null).user))
-    assert(Pointers.isNull(Id("x", Pointers.Null).user))
+  islTest("a null pointer argument reaches ISL as the null address") {
+    // FFM rejects a null MemorySegment; the raw layer maps it. ISL accepts NULL for this optional output.
+    assertEquals(Map("{ [i] -> [i + 1] }").transitiveClosure(null).toString, "{ [i] -> [o0] : o0 > i }")
+    assertEquals(Map("{ [i] -> [i + 1] }").transitiveClosure(Pointers.Null).toString, "{ [i] -> [o0] : o0 > i }")
   }
 
-  islTest("a user pointer is passed through unchanged") {
-    assertEquals(Pointers.address(Id("x", Pointers.fromAddress(0x1234L)).user), 0x1234L)
+  islTest("a pointer argument is passed through unchanged") {
+    val raw = unsafe.ISLLibrary0.isl_id_alloc(summon[Ctx].handle.pointer, "x", Pointers.fromAddress(0x1234L))
+    assertEquals(Pointers.address(unsafe.ISLLibrary0.isl_id_get_user(Id.owned(raw).handle.pointer)), 0x1234L)
   }
 
   islTest("a null string argument and a null string result are both null") {
-    val anonymous = Id(null: String, Pointers.fromAddress(1L))
+    val anonymous = Id(null: String, "a value")
     assertEquals(anonymous.name, null)
   }
 

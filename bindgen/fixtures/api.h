@@ -222,6 +222,17 @@ __isl_export isl_ctx *isl_layer_list_get_ctx(__isl_keep isl_layer_list *list);
 __isl_export isl_size isl_layer_list_size(__isl_keep isl_layer_list *list);
 __isl_export __isl_give isl_layer *isl_layer_list_get_at(__isl_keep isl_layer_list *list, int index);
 
+/* Identifiers: the user pointer carries a Scala value, freed through the free function. */
+typedef struct isl_id isl_id;
+__isl_export __isl_give isl_id *isl_id_copy(__isl_keep isl_id *id);
+__isl_export void isl_id_free(__isl_take isl_id *id);
+__isl_export isl_ctx *isl_id_get_ctx(__isl_keep isl_id *id);
+__isl_export __isl_give isl_id *isl_id_alloc(isl_ctx *ctx, __isl_keep const char *name, void *user);
+__isl_export void *isl_id_get_user(__isl_keep isl_id *id);
+__isl_export __isl_give isl_id *isl_id_set_free_user(__isl_take isl_id *id,
+	void (*free_user)(void *user));
+__isl_export void (*isl_id_get_free_user(__isl_keep isl_id *id))(void *user);
+
 /* Corner cases of the raw mapping. */
 
 /* Integers narrower than int are not widened implicitly. */

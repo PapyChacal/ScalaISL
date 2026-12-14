@@ -32,6 +32,9 @@ jobs:
         - name: Test (GraalVM Native Image)
           run: ./mill graal.nativeRun
 
+        - name: Test (GraalVM Native Image, build-time initialization)
+          run: ./mill graal.buildTimeInit.nativeRun
+
         - name: Publish
           # Only actually publish if new main commit or new tag
           if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')

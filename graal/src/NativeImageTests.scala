@@ -11,6 +11,7 @@ object NativeImageTests:
     classOf[EqualitySuite],
     classOf[ErrorSuite],
     classOf[HierarchySuite],
+    classOf[IdSuite],
     classOf[InteropSuite],
     classOf[LifetimeSuite],
     classOf[ListSuite],

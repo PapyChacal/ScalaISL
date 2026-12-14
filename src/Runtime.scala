@@ -338,3 +338,36 @@ private[isl] object NativeList:
         case failure: Throwable =>
           if live then free(list)
           throw failure
+
+/**
+ * Scala values attached to ISL identifiers, as ISL's C++ bindings attach a `std::any`.
+ *
+ * The identifier's user pointer holds a key into this registry. ISL calls a fixed free
+ * function, [[unsafe.UserDataRelease]], when it frees the identifier; that function
+ * drops the key. An identifier whose free function is another one carries no Scala value.
+ */
+private[isl] object UserData:
+  private val values = ConcurrentHashMap[java.lang.Long, Some[Any]]()
+  private val nextKey = AtomicLong(1L)
+
+  /**
+   * Attach `user` to the identifier made by `alloc`, which receives the key as user pointer.
+   * `setFree` installs the free function and, like `alloc`, throws if ISL failed.
+   */
+  def attach(user: Any, alloc: Ptr => Ptr, setFree: (Ptr, Ptr) => Ptr): Ptr =
+    val key = nextKey.getAndIncrement()
+    values.put(key, Some(user))
+    try setFree(alloc(Pointers.fromAddress(key)), unsafe.UserDataRelease.pointer)
+    catch
+      case failure: Throwable =>
+        // Without the free function installed, ISL never releases the key.
+        values.remove(key)
+        throw failure
+
+  /** The value attached to an identifier with free function `free` and user pointer `user`. */
+  def get(free: Ptr, user: Ptr): Option[Any] =
+    if Pointers.address(free) != Pointers.address(unsafe.UserDataRelease.pointer) then None
+    else Option(values.get(Pointers.address(user))).flatten
+
+  /** Called by ISL as it frees an identifier carrying a key. */
+  def release(user: Ptr): Unit = values.remove(Pointers.address(user))
