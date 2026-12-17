@@ -85,16 +85,40 @@ object `package` extends ScalaModule with IslPublishModule {
 
   def numThreads = java.lang.Thread.activeCount()
 
+  // Use the UCRT64 toolchain only for ISL. Scala Native and GraalVM use the
+  // runner's normal Windows LLVM and Visual Studio tools.
+  def windows = System.mapLibraryName("isl") == "isl.dll"
+
+  def msys(script: String, args: String*) = {
+    val root = os.Path(sys.env.getOrElse("MSYS2_ROOT", "C:/msys64"))
+    os.proc(root / "usr" / "bin" / "bash.exe", "-ec",
+      "export PATH=/ucrt64/bin:/usr/bin\n" + script, "scalaisl", args)
+  }
+
   def compileISL = Task {
     val configure_path = islSources().path / "configure"
-    if(os.proc(configure_path, "--prefix", Task.dest / "install", "--with-int=imath-32", "--enable-portable-binary")
-      .call(cwd = Task.dest, propagateEnv = true, stdout = os.Inherit, stderr = os.Inherit).exitCode != 0) {
-      throw new Exception("Failed to configure ISL")
-    }
-    // ISL's configure appends flags tuned to the build machine (-march=<host>, -ffast-math)
-    // even when CFLAGS is set; overriding CFLAGS for make keeps the bundled library portable.
-    if(os.proc("make", s"-j$numThreads", "CFLAGS=-O2", "install").call(cwd = Task.dest, propagateEnv = true, stdout = os.Inherit, stderr = os.Inherit).exitCode != 0) {
-      throw new Exception("Failed to build ISL")
+    val options = Seq("--with-int=imath-32", "--enable-portable-binary")
+    if (windows) {
+      // ISL's libtool target does not declare -no-undefined on MinGW.
+      // Link the complete archive into one DLL, including its own deallocator.
+      os.write(Task.dest / "free.c", "#include <stdlib.h>\nvoid scalaisl_free(void *p) { free(p); }\n")
+      msys(
+        """configure=$(cygpath -u "$1")
+          |shift
+          |"$configure" "$@" --disable-shared --enable-static
+          |make gitversion.h
+          |make -j"$(nproc)" CFLAGS=-O2 libisl.la
+          |mkdir -p install/lib
+          |gcc -shared -static-libgcc -o install/lib/isl.dll free.c -Wl,--export-all-symbols \
+          |  -Wl,--whole-archive .libs/libisl.a -Wl,--no-whole-archive -lm
+          |""".stripMargin, (configure_path.toString +: options)*)
+        .call(cwd = Task.dest, stdout = os.Inherit, stderr = os.Inherit)
+    } else {
+      os.proc(configure_path, "--prefix", Task.dest / "install", options)
+        .call(cwd = Task.dest, stdout = os.Inherit, stderr = os.Inherit)
+      // Override configure's host-specific optimisation flags for portable binaries.
+      os.proc("make", s"-j$numThreads", "CFLAGS=-O2", "install")
+        .call(cwd = Task.dest, stdout = os.Inherit, stderr = os.Inherit)
     }
 
     PathRef(Task.dest)
@@ -118,8 +142,8 @@ object `package` extends ScalaModule with IslPublishModule {
    * compilation units are the ones ISL's Makefile lists for the configured
    * integer backend. ISL also has C files meant only to be `#include`d; since
    * Scala Native would compile those on their own too, their copies are wrapped
-   * so that they are empty unless included. The configure-generated headers hold
-   * only checks common to POSIX systems with clang.
+   * so that they are empty unless included. Select the C runtime declarations
+   * for the final application's target when compiling the bundled sources.
    */
   def islNativeSources = Task {
     val source = islSources().path
@@ -127,8 +151,9 @@ object `package` extends ScalaModule with IslPublishModule {
     val root = Task.dest / "scala-native"
     val isl = root / "isl"
 
-    val units = os.proc("make", "-s", "-f", "Makefile", "-f", "-", "print-sources")
-      .call(cwd = build, stdin = "print-sources:\n\t@echo $(libisl_la_SOURCES)\n")
+    val make = Seq("make", "-s", "-f", "Makefile", "-f", "-", "print-sources")
+    val printSources = if (windows) msys(make.mkString(" ")) else os.proc(make)
+    val units = printSources.call(cwd = build, stdin = "print-sources:\n\t@echo $(libisl_la_SOURCES)\n")
       .out.text().split("\\s+").filter(_.endsWith(".c")).toSet
     if (units.size < 50) throw new Exception(s"Unexpected ISL source list: $units")
 
@@ -136,7 +161,7 @@ object `package` extends ScalaModule with IslPublishModule {
     val files = os.list(source).filter(isC) ++
       Seq("include", "imath", "imath_wrap").flatMap(dir => os.walk(source / dir)).filter(isC)
     for (file <- files) {
-      val relative = file.relativeTo(source).toString
+      val relative = file.relativeTo(source).segments.mkString("/")
       val target = isl / os.SubPath(relative)
       if (file.ext == "c" && !units.contains(relative))
         os.write(target, "#if __INCLUDE_LEVEL__ /* ScalaISL: compiled only where included */\n" +
@@ -146,7 +171,21 @@ object `package` extends ScalaModule with IslPublishModule {
     val missing = units.filterNot(unit => os.exists(isl / os.SubPath(unit)))
     if (missing.nonEmpty) throw new Exception(s"ISL compilation units not found: $missing")
 
-    os.copy(build / "isl_config.h", isl / "isl_config.h")
+    os.copy(build / "isl_config.h", isl / "isl_config_host.h")
+    os.write(isl / "isl_config.h",
+      """#ifdef _WIN32
+        |#define USE_IMATH_FOR_MP 1
+        |#define USE_SMALL_INT_OPT 1
+        |#define HAVE___ATTRIBUTE__ 1
+        |#define HAVE_DECL___BUILTIN_FFS 1
+        |#define HAVE_DECL__STRICMP 1
+        |#define HAVE_DECL__STRNICMP 1
+        |#include <isl_config_post.h>
+        |#else
+        |#include <isl_config_host.h>
+        |#endif
+        |""".stripMargin)
+
     os.copy(build / "gitversion.h", isl / "gitversion.h")
     os.copy(build / "include" / "isl" / "stdint.h", isl / "include" / "isl" / "stdint.h")
     os.copy(source / "LICENSE", isl / "LICENSE")

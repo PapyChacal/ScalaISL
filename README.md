@@ -22,12 +22,12 @@ This project is in an **experimental state**, is **not intended for serious or p
 
 ## Platforms
 
-ScalaISL targets Linux x86-64 and macOS on Apple Silicon (aarch64).
+ScalaISL targets Linux x86-64, macOS on Apple Silicon (aarch64), and Windows x64.
 The bundled macOS library targets macOS 13 and later. Use an ARM64 JDK on Apple Silicon.
 
 | Platform | Requirements | ISL library |
 |---|---|---|
-| JVM | JDK 22 or later | Bundled `libisl.so` or `libisl.dylib`, extracted on first use |
+| JVM | JDK 22 or later | Bundled `libisl.so`, `libisl.dylib`, or `isl.dll`, extracted on first use |
 | GraalVM Native Image | Tested with GraalVM CE for JDK 25; no configuration | Bundled, kept as an image resource |
 | Scala Native 0.5 | None | Compiled from bundled C sources when the application is linked |
 
@@ -48,6 +48,11 @@ The bundled macOS library targets macOS 13 and later. Use an ARM64 JDK on Apple 
   compiles ISL (a few seconds; cached afterwards), with the optimisation level
   of its build mode: unoptimised in debug builds, `-O2` or `-O3` in release
   builds.
+
+On Windows x64, ISL parameters and results of type C `long` and `unsigned long`
+use 32 bits. ScalaISL exposes them as Scala `Long` on all platforms. On Windows,
+arguments keep their low 32 bits. Use `Val("4294967296")` for integers outside
+the range of C `long`. The `size_t` and `long long` types remain 64-bit.
 
 ## Current limitations
 
@@ -84,13 +89,20 @@ The build downloads the official ISL 0.28 release archive from
 [`libisl.sourceforge.io`](https://libisl.sourceforge.io/isl-0.28.tar.gz) and
 builds it locally. The Scala/libclang generator parses this downloaded source
 tree directly; the source tree is never patched or modified.
-Both platforms use ISL's `imath-32` backend, so consumers need neither a system
+All platforms use ISL's `imath-32` backend, so consumers need neither a system
 ISL installation nor GMP. To build on macOS, install the Xcode Command Line
 Tools (`xcode-select --install`) and an ARM64 JDK 22 or later.
 
 ```bash
 ./mill compile
 ```
+
+On Windows x64, use an x64 Visual Studio developer shell with LLVM on
+`PATH` and [MSYS2](https://www.msys2.org/) installed. In the MSYS2 UCRT64
+shell, install `make`, `diffutils`, and `mingw-w64-ucrt-x86_64-gcc` with
+`pacman -S`. If MSYS2 is installed outside `C:\msys64`, set `MSYS2_ROOT`
+to its installation directory. Run the Mill commands in the developer
+shell using `.\mill.bat` in place of `./mill`.
 
 ### Run the tests
 
@@ -133,15 +145,15 @@ By default, local JVM builds bundle only the host library.
 ./mill publishLocal
 ```
 
-### Package both platforms
+### Package all platforms
 
 Each entry in the publishing matrix builds and tests ScalaISL, then uploads
 its JVM native resources. A separate job merges the uploads into
-`native-libs/native/` and packages both `libisl.so` and `libisl.dylib` in
+`native-libs/native/` and packages `libisl.so`, `libisl.dylib`, and `isl.dll` in
 one JVM jar. Scala Native bundles C sources and needs no extra library.
 
 To reproduce this locally, run `./mill nativeResources` at the same revision
-on both platforms. Copy the contents of both `out/nativeResources.dest/`
+on each platform. Copy the contents of all `out/nativeResources.dest/`
 directories into `native-libs/` on the packaging machine, preserving the
 `native/` subdirectory. Run `./mill jar`. While `native-libs/native/` exists,
 Mill uses its contents as the complete set of JVM native libraries. Remove

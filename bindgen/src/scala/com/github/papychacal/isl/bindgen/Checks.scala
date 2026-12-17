@@ -76,6 +76,11 @@ object Checks:
     assert(!combined.contains("Option(native.ISLLibrary"))
     assert(combined.contains("NativeLibrary.downcall(\"isl_fixture_read_from_str\""))
     val metadata = rendered.files.find(_.name.endsWith("reachability-metadata.json")).get.contents
+    assert(combined.contains("FunctionDescriptor.of(NativeLibrary.cLong, ADDRESS, NativeLibrary.cLong, JAVA_LONG)"))
+    assert(combined.contains("isl_fixture_shift(fixture: Ptr, offset: Int, count: Long): Int = extern"))
+    assert(combined.contains("Integer.toUnsignedLong("))
+    assert(metadata.contains(""""returnType": "jint", "parameterTypes": ["void*", "jint", "jlong"]"""))
+    assert(metadata.contains(""""returnType": "jlong", "parameterTypes": ["void*", "jlong", "jlong"]"""))
     assert(metadata.contains("\"upcalls\""))
     assert(metadata.contains("{ \"glob\": \"native/*\" }"))
     assert(!combined.contains("NativeLibraryResource"))

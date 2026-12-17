@@ -18,8 +18,13 @@ jobs:
           include:
             - platform: linux-x86_64
               runner: ubuntu-latest
+              mill: ./mill
             - platform: macos-aarch64
               runner: macos-15
+              mill: ./mill
+            - platform: windows-x86_64
+              runner: windows-2022
+              mill: ./mill.bat
       runs-on: ${{ matrix.runner }}
       steps:
         - uses: actions/checkout@v7
@@ -32,14 +37,28 @@ jobs:
           if: runner.os == 'macOS'
           run: echo "MACOSX_DEPLOYMENT_TARGET=13.0" >> "$GITHUB_ENV"
 
+        - uses: msys2/setup-msys2@v2
+          if: runner.os == 'Windows'
+          id: msys2
+          with:
+            msystem: UCRT64
+            install: make diffutils mingw-w64-ucrt-x86_64-gcc
+
+        - name: Configure Windows toolchains
+          if: runner.os == 'Windows'
+          run: '"MSYS2_ROOT=${{ steps.msys2.outputs.msys2-location }}" >> $env:GITHUB_ENV'
+
+        - uses: ilammy/msvc-dev-cmd@v1
+          if: runner.os == 'Windows'
+
         - name: Test
-          run: ./mill test
+          run: ${{ matrix.mill }} test
 
         - name: Test (Scala Native)
-          run: ./mill native.test
+          run: ${{ matrix.mill }} native.test
 
         - name: Test (GraalVM Native Image, build-time initialization)
-          run: ./mill graal.nativeRun
+          run: ${{ matrix.mill }} graal.nativeRun
 
         - uses: actions/upload-artifact@v4
           with:

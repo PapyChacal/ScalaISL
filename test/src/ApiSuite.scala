@@ -2,6 +2,19 @@ package com.github.papychacal.isl
 
 /** Naming and calling conventions of the generated Scala API. */
 class ApiSuite extends IslSuite:
+  islTest("C long preserves the sign of negative values") {
+    assertEquals(Val(-1234567L).toString, "-1234567")
+    assertEquals(Val("-1234567").numSi, -1234567L)
+  }
+
+  islTest("unsigned long preserves the high bit of a 32-bit value") {
+    val limit = 0xffffffffL
+    assertEquals(Val.intFromUi(limit).toString, "4294967295")
+    val ctx = summon[Ctx]
+    ctx.setMaxOperations(limit)
+    assertEquals(ctx.maxOperations, limit)
+  }
+
   test("enum cases are named without the C value prefix") {
     assertEquals(DimType.values.map(_.toString).toList, List("Cst", "Param", "In", "Out", "Div", "All"))
     assertEquals(AstNodeType.values.map(_.toString).toList, List("For", "If", "Block", "Mark", "User"))
