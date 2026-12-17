@@ -20,6 +20,19 @@ object ScalaRenderer:
     def name: String = function.name
     def takesResultString: Boolean = result == "String" && function.resultOwnership.contains(Ownership.Give)
 
+    // Windows x64 uses LLP64. Only C long narrows, not size_t or long long.
+    lazy val narrowLong: RawFunction =
+      def carrier(t: CType, raw: String): String = normalize(t.spelling) match
+        case "long" | "long int" | "unsigned long" | "unsigned long int" => "Int"
+        case _ => raw
+      copy(result = carrier(function.result, result), parameters =
+        parameters.zip(function.parameters).map { case ((name, tpe), p) => name -> carrier(p.cType, tpe) })
+
+    def widenResult(call: String): String =
+      if result == narrowLong.result then call
+      else if function.result.spelling.startsWith("unsigned") then s"Integer.toUnsignedLong($call)"
+      else s"{ val result: Int = $call; result.toLong }"
+
   /**
    * One native callback signature, served by one trampoline per platform.
    *
@@ -146,6 +159,7 @@ object ScalaRenderer:
     case "Ptr" | "String" => "ADDRESS"
     case "Int" => "JAVA_INT"
     case "Long" => "JAVA_LONG"
+    case "CLong" => "NativeLibrary.cLong"
     case "Float" => "JAVA_FLOAT"
     case "Double" => "JAVA_DOUBLE"
     case "Boolean" => "JAVA_BOOLEAN"
@@ -179,31 +193,39 @@ object ScalaRenderer:
     val libraries = rawParts(functions, functionParts).map { (part, declarations) =>
       val methods = declarations.zipWithIndex.map { (raw, index) =>
         val handle = s"handle$index"
-        val arguments = raw.parameters.map { (name, tpe) =>
-          tpe match
-            case "Ptr" => s"NativeLibrary.address($name)"
-            case "String" => s"NativeLibrary.cString(__arena, $name)"
-            case _ => name
-        }.mkString(", ")
-        val invocation = s"__h.invokeExact($arguments)"
-        val call = raw.result match
-          case "Unit" => s"($invocation: Unit)"
-          case "Ptr" => s"$invocation.asInstanceOf[MemorySegment]"
-          case "String" =>
-            val decode = if raw.takesResultString then "takeString" else "string"
-            s"NativeLibrary.$decode($invocation.asInstanceOf[MemorySegment])"
-          case tpe => s"$invocation.asInstanceOf[$tpe]"
+        val narrow = raw.narrowLong
+        def layoutType(tpe: String, small: String) = if tpe == small then tpe else "CLong"
+        val layout = jvmDescriptor(layoutType(raw.result, narrow.result),
+          raw.parameters.zip(narrow.parameters).map((p, n) => layoutType(p._2, n._2)))
+        def invoke(abi: RawFunction): String =
+          val arguments = abi.parameters.zip(raw.parameters).map { case ((name, tpe), (_, original)) =>
+            tpe match
+              case "Ptr" => s"NativeLibrary.address($name)"
+              case "String" => s"NativeLibrary.cString(__arena, $name)"
+              case _ if tpe != original => s"$name.toInt"
+              case _ => name
+          }.mkString(", ")
+          val invocation = s"__h.invokeExact($arguments)"
+          abi.result match
+            case "Unit" => s"($invocation: Unit)"
+            case "Ptr" => s"$invocation.asInstanceOf[MemorySegment]"
+            case "String" =>
+              val decode = if raw.takesResultString then "takeString" else "string"
+              s"NativeLibrary.$decode($invocation.asInstanceOf[MemorySegment])"
+            case tpe => s"$invocation.asInstanceOf[$tpe]"
+        val dispatch = if narrow == raw then invoke(raw) else
+          s"if NativeLibrary.cLong.byteSize() == 4 then ${raw.widenResult(invoke(narrow))} else ${invoke(raw)}"
         val body =
           if raw.parameters.exists(_._2 == "String") then
             s"""    val __arena = Arena.ofConfined()
-               |    try $call
+               |    try $dispatch
                |    finally __arena.close()""".stripMargin
-          else s"    $call"
+          else s"    $dispatch"
         s"""  private var $handle: MethodHandle = null
            |${documentation(raw.function)}  def ${scalaIdentifier(raw.name)}(${rawParameters(raw)}): ${raw.result} =
            |    var __h = $handle
            |    if __h == null then
-           |      __h = NativeLibrary.downcall("${raw.name}", ${jvmDescriptor(raw.result, raw.parameters.map(_._2))})
+           |      __h = NativeLibrary.downcall("${raw.name}", $layout)
            |      $handle = __h
            |$body
            |""".stripMargin
@@ -251,10 +273,14 @@ object ScalaRenderer:
     }.mkString
     val functionPointers = shapes.map(_.parameters.size).distinct.sorted.map(n => s"CFuncPtr$n").mkString(", ")
     val libraries = rawParts(functions, functionParts).map { (part, declarations) =>
-      val externs = declarations.map { raw =>
+      def externsFor(group: Vector[RawFunction]) = group.map { raw =>
         val parameters = raw.parameters.map((name, tpe) => s"$name: ${nativeCarrier(tpe)}").mkString(", ")
         s"  def ${scalaIdentifier(raw.name)}($parameters): ${nativeCarrier(raw.result)} = extern"
       }.mkString("\n")
+      val externs = externsFor(declarations)
+      val windows = declarations.filter(raw => raw.narrowLong != raw).map(_.narrowLong)
+      val windowsExterns = if windows.isEmpty then "" else
+        s"@extern\nprivate[unsafe] object ISLWindows$part:\n${externsFor(windows)}\n"
       val methods = declarations.map { raw =>
         val arguments = raw.parameters.map { (name, tpe) =>
           if tpe == "String" then s"NativeLibrary.cString($name)(using __zone)" else name
@@ -262,6 +288,12 @@ object ScalaRenderer:
         val invocation = s"ISLExtern$part.${scalaIdentifier(raw.name)}($arguments)"
         val call = raw.result match
           case "String" => s"NativeLibrary.${if raw.takesResultString then "takeString" else "string"}($invocation)"
+          case _ if raw.narrowLong != raw =>
+            val args = raw.narrowLong.parameters.zip(raw.parameters).map { case ((name, tpe), (_, original)) =>
+              if tpe == original then name else s"$name.toInt"
+            }.mkString(", ")
+            val win = raw.widenResult(s"ISLWindows$part.${scalaIdentifier(raw.name)}($args)")
+            s"if scala.scalanative.meta.LinktimeInfo.isWindows then $win else $invocation"
           case _ => invocation
         val body =
           if raw.parameters.exists(_._2 == "String") then s"Zone.acquire { (__zone: Zone) => $call }"
@@ -271,7 +303,7 @@ object ScalaRenderer:
       s"""@extern
          |private[unsafe] object ISLExtern$part:
          |$externs
-         |
+         |$windowsExterns
          |object ISLLibrary$part:
          |$methods""".stripMargin
     }.mkString("\n")
@@ -320,7 +352,7 @@ object ScalaRenderer:
          |      ]
          |    }""".stripMargin)
     val free = ("Unit", Vector("Ptr"))
-    val downcalls = (functions.map(raw => (raw.result, raw.parameters.map(_._2))) :+ free)
+    val downcalls = (functions.flatMap(raw => Vector(raw, raw.narrowLong)).map(raw => (raw.result, raw.parameters.map(_._2))) :+ free)
       .map((result, parameters) => (metadataType(result), parameters.map(metadataType)))
       .distinct.sortBy(_.toString)
       .map((result, parameters) =>
@@ -336,7 +368,7 @@ object ScalaRenderer:
     }
     s"""{
        |  "resources": [
-       |    { "glob": "native/*" }
+       |    { "glob": "native/*/*" }
        |  ],
        |  "reflection": [
        |    {

@@ -42,6 +42,12 @@ Both raw layers expose the same Scala signatures. Their types are `Ptr` (a
 strings, and Scala primitives. The public API is therefore platform-independent.
 A `__isl_give char *` result is freed after decoding.
 
+The generator distinguishes C `long` from `size_t` and `long long` by its
+declared spelling. The JVM uses the linker's canonical `long` layout and
+the matching `invokeExact` carrier. GraalVM metadata includes both widths.
+Scala Native 0.5.13 aliases `CLong` to pointer-sized `Size`, so a link-time
+Windows branch selects 32-bit externs for C `long`.
+
 ## Callbacks
 
 Native code calls one fixed trampoline per callback signature (`Trampolines`).

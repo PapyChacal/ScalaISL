@@ -5,6 +5,7 @@ import mill.util.VcsVersion
 import mill.scalalib.publish.{PomSettings, License, VersionControl, Developer}
 
 import os._
+import com.github.papychacal.isl.internal.NativePlatform
 
 /** Publication settings shared by the JVM and Scala Native artifacts. */
 trait IslPublishModule extends SonatypeCentralPublishModule {
@@ -58,7 +59,7 @@ object `package` extends ScalaModule with IslPublishModule {
   }
 
   /** Shared sources, then the JVM (FFM) raw layer. */
-  override def sources = Task.Sources("src", "src-jvm")
+  override def sources = Task.Sources("src", "src-jvm", "mill-build/src/NativePlatform.scala")
 
   /** FFM calls are restricted methods; this silences the JDK's warnings when running tests. */
   override def forkArgs = Seq("--enable-native-access=ALL-UNNAMED")
@@ -85,31 +86,56 @@ object `package` extends ScalaModule with IslPublishModule {
 
   def numThreads = java.lang.Thread.activeCount()
 
+  // Use the MSYS2 toolchain only for ISL. Scala Native and GraalVM use the
+  // runner's normal Windows LLVM and Visual Studio tools.
+  def windows = System.mapLibraryName("isl") == "isl.dll"
+
+  def msys(script: String, args: String*) = {
+    val root = os.Path(sys.env.getOrElse("MSYS2_ROOT", "C:/msys64"))
+    val toolchain = if (NativePlatform.current == "windows-aarch64")
+      "export PATH=/clangarm64/bin:/usr/bin CC=clang CXX=clang++"
+    else
+      "export PATH=/ucrt64/bin:/usr/bin CC=gcc CXX=g++"
+    os.proc(root / "usr" / "bin" / "bash.exe", "-ec",
+      toolchain + "\n" + script, "scalaisl", args)
+  }
+
   def compileISL = Task {
     val configure_path = islSources().path / "configure"
-    if(os.proc(configure_path, "--prefix", Task.dest / "install", "--with-int=imath-32", "--enable-portable-binary")
-      .call(cwd = Task.dest, propagateEnv = true, stdout = os.Inherit, stderr = os.Inherit).exitCode != 0) {
-      throw new Exception("Failed to configure ISL")
-    }
-    // ISL's configure appends flags tuned to the build machine (-march=<host>, -ffast-math)
-    // even when CFLAGS is set; overriding CFLAGS for make keeps the bundled library portable.
-    if(os.proc("make", s"-j$numThreads", "CFLAGS=-O2", "install").call(cwd = Task.dest, propagateEnv = true, stdout = os.Inherit, stderr = os.Inherit).exitCode != 0) {
-      throw new Exception("Failed to build ISL")
+    val options = Seq("--with-int=imath-32", "--enable-portable-binary")
+    if (windows) {
+      // ISL's libtool target does not declare -no-undefined on MinGW.
+      // Link the complete archive into one DLL, including its own deallocator.
+      os.write(Task.dest / "free.c", "#include <stdlib.h>\nvoid scalaisl_free(void *p) { free(p); }\n")
+      msys(
+        """configure=$(cygpath -u "$1")
+          |shift
+          |"$configure" "$@" --disable-shared --enable-static
+          |make gitversion.h
+          |make -j"$(nproc)" CFLAGS=-O2 libisl.la
+          |mkdir -p install/lib
+          |"$CC" -shared -static-libgcc -o install/lib/isl.dll free.c -Wl,--export-all-symbols \
+          |  -Wl,--whole-archive .libs/libisl.a -Wl,--no-whole-archive -lm
+          |""".stripMargin, (configure_path.toString +: options)*)
+        .call(cwd = Task.dest, stdout = os.Inherit, stderr = os.Inherit)
+    } else {
+      os.proc(configure_path, "--prefix", Task.dest / "install", options)
+        .call(cwd = Task.dest, stdout = os.Inherit, stderr = os.Inherit)
+      // Override configure's host-specific optimisation flags for portable binaries.
+      os.proc("make", s"-j$numThreads", "CFLAGS=-O2", "install")
+        .call(cwd = Task.dest, stdout = os.Inherit, stderr = os.Inherit)
     }
 
     PathRef(Task.dest)
   }
 
   def nativeResources = Task {
-    val libraries = os.list(compileISL().path / "install" / "lib").filter { path =>
-      os.isFile(path) && path.last.matches("libisl\\.so\\.\\d+\\.\\d+\\.\\d+")
-    }
-    if (libraries.size != 1)
-      throw new Exception(s"Expected exactly one versioned ISL shared library, found: $libraries")
-
-    val resourceDir = Task.dest / "native"
+    val name = System.mapLibraryName("isl")
+    // Resolve the unversioned symlink installed by libtool on both Linux and macOS.
+    val library = os.Path((compileISL().path / "install" / "lib" / name).toNIO.toRealPath())
+    val resourceDir = Task.dest / "native" / NativePlatform.current
     os.makeDir.all(resourceDir)
-    os.copy(libraries.head, resourceDir / System.mapLibraryName("isl"))
+    os.copy(library, resourceDir / name)
     Seq(PathRef(Task.dest))
   }
 
@@ -121,8 +147,8 @@ object `package` extends ScalaModule with IslPublishModule {
    * compilation units are the ones ISL's Makefile lists for the configured
    * integer backend. ISL also has C files meant only to be `#include`d; since
    * Scala Native would compile those on their own too, their copies are wrapped
-   * so that they are empty unless included. The configure-generated headers hold
-   * only checks common to POSIX systems with clang.
+   * so that they are empty unless included. Select the C runtime declarations
+   * for the final application's target when compiling the bundled sources.
    */
   def islNativeSources = Task {
     val source = islSources().path
@@ -130,8 +156,9 @@ object `package` extends ScalaModule with IslPublishModule {
     val root = Task.dest / "scala-native"
     val isl = root / "isl"
 
-    val units = os.proc("make", "-s", "-f", "Makefile", "-f", "-", "print-sources")
-      .call(cwd = build, stdin = "print-sources:\n\t@echo $(libisl_la_SOURCES)\n")
+    val make = Seq("make", "-s", "-f", "Makefile", "-f", "-", "print-sources")
+    val printSources = if (windows) msys(make.mkString(" ")) else os.proc(make)
+    val units = printSources.call(cwd = build, stdin = "print-sources:\n\t@echo $(libisl_la_SOURCES)\n")
       .out.text().split("\\s+").filter(_.endsWith(".c")).toSet
     if (units.size < 50) throw new Exception(s"Unexpected ISL source list: $units")
 
@@ -139,7 +166,7 @@ object `package` extends ScalaModule with IslPublishModule {
     val files = os.list(source).filter(isC) ++
       Seq("include", "imath", "imath_wrap").flatMap(dir => os.walk(source / dir)).filter(isC)
     for (file <- files) {
-      val relative = file.relativeTo(source).toString
+      val relative = file.relativeTo(source).segments.mkString("/")
       val target = isl / os.SubPath(relative)
       if (file.ext == "c" && !units.contains(relative))
         os.write(target, "#if __INCLUDE_LEVEL__ /* ScalaISL: compiled only where included */\n" +
@@ -149,7 +176,21 @@ object `package` extends ScalaModule with IslPublishModule {
     val missing = units.filterNot(unit => os.exists(isl / os.SubPath(unit)))
     if (missing.nonEmpty) throw new Exception(s"ISL compilation units not found: $missing")
 
-    os.copy(build / "isl_config.h", isl / "isl_config.h")
+    os.copy(build / "isl_config.h", isl / "isl_config_host.h")
+    os.write(isl / "isl_config.h",
+      """#ifdef _WIN32
+        |#define USE_IMATH_FOR_MP 1
+        |#define USE_SMALL_INT_OPT 1
+        |#define HAVE___ATTRIBUTE__ 1
+        |#define HAVE_DECL___BUILTIN_FFS 1
+        |#define HAVE_DECL__STRICMP 1
+        |#define HAVE_DECL__STRNICMP 1
+        |#include <isl_config_post.h>
+        |#else
+        |#include <isl_config_host.h>
+        |#endif
+        |""".stripMargin)
+
     os.copy(build / "gitversion.h", isl / "gitversion.h")
     os.copy(build / "include" / "isl" / "stdint.h", isl / "include" / "isl" / "stdint.h")
     os.copy(source / "LICENSE", isl / "LICENSE")
@@ -200,13 +241,19 @@ object `package` extends ScalaModule with IslPublishModule {
   /** Hand-written JVM resources: GraalVM Native Image's class initialization settings. */
   def jvmResources = Task.Source(moduleDir / "resources-jvm")
 
+  // The packaging job merges the resource trees produced by all matrix runners.
+  def stagedLibraries = Task.Sources("native-libs")
+
   def resources = Task {
-    super.resources() ++ nativeResources() ++ Seq(jvmResources(), PathRef(bindings().path / "jvm-resources"))
+    val staged = stagedLibraries().filter(dir => os.isDir(dir.path / "native"))
+    val libraries = if (staged.nonEmpty) staged else nativeResources()
+    super.resources() ++ libraries ++ Seq(jvmResources(), PathRef(bindings().path / "jvm-resources"))
   }
 
   def munit = mvn"org.scalameta::munit::1.3.6"
 
   object test extends ScalaTests with TestModule.Munit {
+    override def sources = Task.Sources("src", "src-jvm")
     override def mvnDeps = super.mvnDeps() ++ Seq(
       build.munit
     )
@@ -245,19 +292,6 @@ object `package` extends ScalaModule with IslPublishModule {
    * the metadata ScalaISL ships in its jar, as a consumer's image would.
    */
   object graal extends ScalaModule with NativeImageModule {
-    /**
-     * The same tests in an image that initializes every class at build time, as some applications do.
-     * ScalaISL's `native-image.properties` must keep its own classes at run time.
-     */
-    object buildTimeInit extends ScalaModule with NativeImageModule {
-      override def scalaVersion = build.scalaVersion()
-      override def jvmVersion = graal.jvmVersion()
-      override def moduleDeps = Seq(graal)
-      override def mainClass = graal.mainClass()
-      override def forkArgs = build.forkArgs()
-      override def nativeImageOptions = Task { graal.nativeImageOptions() ++ Seq("--initialize-at-build-time") }
-    }
-
     override def scalaVersion = build.scalaVersion()
     override def jvmVersion = "graalvm-community:25"
     override def moduleDeps = Seq(build.test)
@@ -288,6 +322,8 @@ object `package` extends ScalaModule with IslPublishModule {
     override def nativeImageOptions = Task {
       Seq(
         "--enable-native-access=ALL-UNNAMED",
+        // Exercise the runtime initialization exceptions in native-image.properties.
+        "--initialize-at-build-time",
         s"-H:ConfigurationFileDirectories=${agentMetadata().path}"
       )
     }

@@ -22,14 +22,23 @@ This project is in an **experimental state**, is **not intended for serious or p
 
 ## Platforms
 
-| Platform | Requirements | ISL library |
-|---|---|---|
-| JVM | JDK 22 or later | Bundled Linux x86-64 `libisl.so`, extracted on first use |
-| GraalVM Native Image | Tested with GraalVM CE for JDK 25; no configuration | Bundled, kept as an image resource |
-| Scala Native 0.5 | None | Compiled from bundled C sources when the application is linked |
+| OS and architecture | JVM (JDK 22+) | Scala Native 0.5 | GraalVM Native Image (JDK 25) |
+|---|:---:|:---:|:---:|
+| Linux x86-64 | Yes | Yes | Yes |
+| Linux ARM64 | Yes | Yes | Yes |
+| macOS x86-64 (Intel) | Yes | Yes | **No** |
+| macOS ARM64 (Apple Silicon) | Yes | Yes | Yes |
+| Windows x86-64 | Yes | Yes | Yes |
+| Windows ARM64 | Yes | Yes | **No** |
+
+ScalaISL cannot use GraalVM Native Image on **Intel macOS** or **Windows ARM64**
+because [GraalVM 25 lacks FFM support on those targets](https://www.graalvm.org/jdk25/reference-manual/native-image/native-code-interoperability/ffm-api/#foreign-functions).
+
+Use a JDK matching the target architecture. The macOS libraries target macOS 13 and later.
 
 - **JVM**: calls go through Java's Foreign Function & Memory (FFM) API, with no
-  runtime dependency. The JDK warns about restricted methods unless the
+  runtime dependency. ScalaISL extracts the bundled library on first use.
+  The JDK warns about restricted methods unless the
   application runs with `--enable-native-access=ALL-UNNAMED`.
 - **GraalVM Native Image**: the jar ships
   `META-INF/native-image/io.github.papychacal/scalaisl/reachability-metadata.json`,
@@ -44,15 +53,18 @@ This project is in an **experimental state**, is **not intended for serious or p
   into the application like its own native code. An application's first link
   compiles ISL (a few seconds; cached afterwards), with the optimisation level
   of its build mode: unoptimised in debug builds, `-O2` or `-O3` in release
-  builds. ISL's configuration headers hold only checks common to POSIX systems
-  with clang; only Linux x86-64 has been tested.
+  builds.
+
+On both Windows architectures, ISL parameters and results of type C `long` and `unsigned long`
+use 32 bits. ScalaISL exposes them as Scala `Long` on all platforms. On Windows,
+arguments keep their low 32 bits. Use `Val("4294967296")` for integers outside
+the range of C `long`. The `size_t` and `long long` types remain 64-bit.
 
 ## Current limitations
 
 - The public mapping report still identifies declarations that need bespoke
   wrappers, such as by-value `isl_maybe_*` structs and consuming types without
   a native copy operation.
-- Distribution beyond linux-x86 has not been validated.
 - Callbacks need ISL's `void *user` argument to reach their Scala closure.
   Functions whose callback has none, such as `isl_id_set_free_user`, are
   reported in the generation report and absent from the Scala API.
@@ -83,22 +95,36 @@ The build downloads the official ISL 0.28 release archive from
 [`libisl.sourceforge.io`](https://libisl.sourceforge.io/isl-0.28.tar.gz) and
 builds it locally. The Scala/libclang generator parses this downloaded source
 tree directly; the source tree is never patched or modified.
-The currently published artifact bundles a Linux x86-64 native library using
-ISL's `imath-32` backend, so consumers do not need a system ISL or GMP
-installation.
+All platforms use ISL's `imath-32` backend, so consumers need neither a system
+ISL installation nor GMP. To build on macOS, install the Xcode Command Line
+Tools (`xcode-select --install`) and JDK 22 or later.
 
 ```bash
 ./mill compile
 ```
 
+On Windows, use a Visual Studio developer shell for your architecture with
+LLVM on `PATH`. Install [MSYS2](https://www.msys2.org/) and run the command
+for your target in the corresponding MSYS2 shell.
+
+| Target | MSYS2 shell | Install command |
+|---|---|---|
+| x86-64 | UCRT64 | `pacman -S make diffutils mingw-w64-ucrt-x86_64-gcc` |
+| ARM64 | CLANGARM64 | `pacman -S make diffutils mingw-w64-clang-aarch64-clang` |
+
+If MSYS2 is installed outside `C:\msys64`, set `MSYS2_ROOT` to its installation
+directory. Run the Mill commands in the developer shell using `.\mill.bat`
+in place of `./mill`.
+
 ### Run the tests
 
-The same suites run on each platform.
+CI runs JVM and Scala Native tests on all six targets. It runs Native Image
+tests where [GraalVM 25 supports FFM downcalls and upcalls](https://www.graalvm.org/jdk25/reference-manual/native-image/native-code-interoperability/ffm-api/#foreign-functions).
 
 ```bash
 ./mill test                # JVM
 ./mill native.test         # Scala Native
-./mill graal.nativeRun     # GraalVM Native Image (downloads GraalVM CE)
+./mill graal.nativeRun     # GraalVM Native Image with build-time initialization
 ```
 
 `graal` takes JUnit's reflection metadata from the GraalVM tracing agent. It
@@ -125,8 +151,35 @@ Generated sources live only in Mill task output (`out/bindings.dest`). They are 
 from the downloaded ISL sources and are not committed.
 
 ### Publish locally
-to build and use as a dependency locally, e.g. try it out on non-linux and/or non-x86.
+
+By default, local JVM builds bundle only the host library.
 
 ```bash
 ./mill publishLocal
 ```
+
+### Package all platforms
+
+Each matrix job uploads a resource tree under `native/<os>-<arch>/`.
+Mill and the JVM loader use the same platform names. For example, Linux
+x86-64 and Linux ARM64 can each supply a `libisl.so` without overwriting
+one another. The current matrix packages these paths in one JVM jar.
+
+```text
+native/linux-x86_64/libisl.so
+native/linux-aarch64/libisl.so
+native/macos-x86_64/libisl.dylib
+native/macos-aarch64/libisl.dylib
+native/windows-x86_64/isl.dll
+native/windows-aarch64/isl.dll
+```
+
+GraalVM includes the same resources. Scala Native bundles C sources and
+needs no extra library.
+
+To reproduce this locally, run `./mill nativeResources` at the same revision
+on each platform. Copy the contents of all `out/nativeResources.dest/`
+directories into `native-libs/` on the packaging machine, preserving each
+`native/<os>-<arch>/` directory. Run `./mill jar`. While `native-libs/native/` exists,
+Mill uses its contents as the complete set of JVM native libraries. Remove
+the staging directory to resume host-only builds.

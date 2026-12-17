@@ -235,6 +235,10 @@ __isl_export void (*isl_id_get_free_user(__isl_keep isl_id *id))(void *user);
 
 /* Corner cases of the raw mapping. */
 
+/* long follows the ABI, while long long stays 64 bits. */
+__isl_export long isl_fixture_shift(__isl_keep isl_fixture *fixture, long offset, long long count);
+__isl_export unsigned long isl_fixture_limit(__isl_keep isl_fixture *fixture);
+
 /* Integers narrower than int are not widened implicitly. */
 __isl_export int isl_fixture_set_char(__isl_keep isl_fixture *fixture, char c);
 

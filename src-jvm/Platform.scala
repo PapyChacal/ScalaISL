@@ -1,5 +1,6 @@
 package com.github.papychacal.isl.unsafe
 
+import com.github.papychacal.isl.internal.NativePlatform
 import java.lang.foreign.{Arena, FunctionDescriptor, Linker, MemorySegment, SymbolLookup}
 import java.lang.foreign.ValueLayout.{ADDRESS, JAVA_INT}
 import java.lang.invoke.{MethodHandle, MethodHandles}
@@ -29,7 +30,8 @@ object Pointers:
 private[isl] object NativeLibrary:
   private val linker = Linker.nativeLinker()
   private val libraryName = System.mapLibraryName("isl")
-  private val resource = s"/native/$libraryName"
+  val cLong = linker.canonicalLayouts().get("long")
+  private val resource = s"/native/${NativePlatform.current}/$libraryName"
 
   private lazy val extractedLibrary: Path =
     val input = Option(getClass.getResourceAsStream(resource)).getOrElse {
@@ -46,8 +48,12 @@ private[isl] object NativeLibrary:
   private lazy val library: SymbolLookup = SymbolLookup.libraryLookup(extractedLibrary, Arena.global())
 
   private lazy val freeHandle: MethodHandle =
-    val free = linker.defaultLookup().find("free").orElseThrow(() => UnsatisfiedLinkError("C library symbol not found: free"))
-    linker.downcallHandle(free, FunctionDescriptor.ofVoid(ADDRESS))
+    val descriptor = FunctionDescriptor.ofVoid(ADDRESS)
+    // The Windows DLL must release strings using the same CRT that allocated them.
+    if libraryName.endsWith(".dll") then downcall("scalaisl_free", descriptor)
+    else
+      val free = linker.defaultLookup().find("free").orElseThrow(() => UnsatisfiedLinkError("C library symbol not found: free"))
+      linker.downcallHandle(free, descriptor)
 
   /** Link an ISL function. */
   def downcall(symbol: String, descriptor: FunctionDescriptor): MethodHandle =

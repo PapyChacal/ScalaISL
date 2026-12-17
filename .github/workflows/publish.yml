@@ -11,32 +11,127 @@ permissions:
   contents: read
 
 jobs:
-    publish:
-      runs-on: ubuntu-latest
+    test:
+      strategy:
+        fail-fast: false
+        matrix:
+          os: [linux, macos, windows]
+          arch: [x86_64, aarch64]
+          include:
+            - mill: ./mill
+              graal: true
+            - os: windows
+              mill: ./mill.bat
+            - os: linux
+              arch: x86_64
+              runner: ubuntu-latest
+              package: true
+            - os: linux
+              arch: aarch64
+              runner: ubuntu-24.04-arm
+            # GraalVM 25 lacks FFM support on Intel macOS and Windows ARM64.
+            - os: macos
+              arch: x86_64
+              runner: macos-15-intel
+              graal: false
+            - os: macos
+              arch: aarch64
+              runner: macos-15
+            - os: windows
+              arch: x86_64
+              runner: windows-2022
+              msvc: x64
+              msystem: UCRT64
+              compiler: mingw-w64-ucrt-x86_64-gcc
+            - os: windows
+              arch: aarch64
+              runner: windows-11-arm
+              graal: false
+              msvc: arm64
+              msystem: CLANGARM64
+              compiler: mingw-w64-clang-aarch64-clang
+      name: Test (${{ matrix.os }}-${{ matrix.arch }})
+      runs-on: ${{ matrix.runner }}
       steps:
-        - name: Checkout
-          uses: actions/checkout@v7
+        - uses: actions/checkout@v7
 
-        - name: Dependencies
+        - name: Install Linux dependencies
+          if: runner.os == 'Linux'
           run: sudo apt install -y autoconf automake curl libtool llvm libclang-dev
-        
-        - name: Build
-          run: ./mill compile
+
+        - name: Set macOS deployment target
+          if: runner.os == 'macOS'
+          run: echo "MACOSX_DEPLOYMENT_TARGET=13.0" >> "$GITHUB_ENV"
+
+        - uses: msys2/setup-msys2@v2
+          if: runner.os == 'Windows'
+          id: msys2
+          with:
+            msystem: ${{ matrix.msystem }}
+            install: make diffutils ${{ matrix.compiler }}
+
+        - name: Configure Windows toolchains
+          if: runner.os == 'Windows'
+          run: '"MSYS2_ROOT=${{ steps.msys2.outputs.msys2-location }}" >> $env:GITHUB_ENV'
+
+        - uses: ilammy/msvc-dev-cmd@v1
+          if: runner.os == 'Windows'
+          with:
+            arch: ${{ matrix.msvc }}
 
         - name: Test
-          run: ./mill test
+          run: ${{ matrix.mill }} test
 
         - name: Test (Scala Native)
-          run: ./mill native.test
-
-        - name: Test (GraalVM Native Image)
-          run: ./mill graal.nativeRun
+          run: ${{ matrix.mill }} native.test
 
         - name: Test (GraalVM Native Image, build-time initialization)
-          run: ./mill graal.buildTimeInit.nativeRun
+          if: matrix.graal
+          run: ${{ matrix.mill }} graal.nativeRun
+
+        - uses: actions/upload-artifact@v4
+          with:
+            name: isl-${{ matrix.os }}-${{ matrix.arch }}
+            path: out/nativeResources.dest/
+            if-no-files-found: error
+
+        # Preserve timestamps, permissions and symlinks, but leave out daemon state and tests.
+        - name: Archive Mill outputs for packaging
+          if: matrix.package
+          run: |
+            tar --exclude='out/mill-*' --exclude=out/test --exclude=out/native/test \
+              --exclude=out/graal -cf mill-out.tar out
+
+        - uses: actions/upload-artifact@v4
+          if: matrix.package
+          with:
+            name: mill-out
+            path: mill-out.tar
+            retention-days: 1
+
+    package:
+      needs: test
+      runs-on: ubuntu-latest
+      steps:
+        - uses: actions/checkout@v7
+
+        - uses: actions/download-artifact@v4
+          with:
+            name: mill-out
+
+        - name: Restore Mill outputs
+          run: tar -xf mill-out.tar
+
+        - uses: actions/download-artifact@v4
+          with:
+            pattern: isl-*
+            path: native-libs
+            merge-multiple: true
+
+        - name: Package JVM and Scala Native jars
+          run: ./mill jar + native.jar
 
         - name: Publish
-          # Only actually publish if new main commit or new tag
           if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
           env:
             MILL_PGP_SECRET_BASE64: ${{ secrets.PGP_SECRET_BASE64 }}
