@@ -11,17 +11,26 @@ permissions:
   contents: read
 
 jobs:
-    publish:
-      runs-on: ubuntu-latest
+    test:
+      strategy:
+        fail-fast: false
+        matrix:
+          include:
+            - platform: linux-x86_64
+              runner: ubuntu-latest
+            - platform: macos-aarch64
+              runner: macos-15
+      runs-on: ${{ matrix.runner }}
       steps:
-        - name: Checkout
-          uses: actions/checkout@v7
+        - uses: actions/checkout@v7
 
-        - name: Dependencies
+        - name: Install Linux dependencies
+          if: runner.os == 'Linux'
           run: sudo apt install -y autoconf automake curl libtool llvm libclang-dev
-        
-        - name: Build
-          run: ./mill compile
+
+        - name: Set macOS deployment target
+          if: runner.os == 'macOS'
+          run: echo "MACOSX_DEPLOYMENT_TARGET=13.0" >> "$GITHUB_ENV"
 
         - name: Test
           run: ./mill test
@@ -35,8 +44,31 @@ jobs:
         - name: Test (GraalVM Native Image, build-time initialization)
           run: ./mill graal.buildTimeInit.nativeRun
 
+        - uses: actions/upload-artifact@v4
+          with:
+            name: isl-${{ matrix.platform }}
+            path: out/nativeResources.dest/
+            if-no-files-found: error
+
+    package:
+      needs: test
+      runs-on: ubuntu-latest
+      steps:
+        - uses: actions/checkout@v7
+
+        - name: Install Linux dependencies
+          run: sudo apt install -y autoconf automake curl libtool llvm libclang-dev
+
+        - uses: actions/download-artifact@v4
+          with:
+            pattern: isl-*
+            path: native-libs
+            merge-multiple: true
+
+        - name: Package JVM and Scala Native jars
+          run: ./mill jar + native.jar
+
         - name: Publish
-          # Only actually publish if new main commit or new tag
           if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
           env:
             MILL_PGP_SECRET_BASE64: ${{ secrets.PGP_SECRET_BASE64 }}

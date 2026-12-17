@@ -101,15 +101,12 @@ object `package` extends ScalaModule with IslPublishModule {
   }
 
   def nativeResources = Task {
-    val libraries = os.list(compileISL().path / "install" / "lib").filter { path =>
-      os.isFile(path) && path.last.matches("libisl\\.so\\.\\d+\\.\\d+\\.\\d+")
-    }
-    if (libraries.size != 1)
-      throw new Exception(s"Expected exactly one versioned ISL shared library, found: $libraries")
-
+    val name = System.mapLibraryName("isl")
+    // Resolve the unversioned symlink installed by libtool on both Linux and macOS.
+    val library = os.Path((compileISL().path / "install" / "lib" / name).toNIO.toRealPath())
     val resourceDir = Task.dest / "native"
     os.makeDir.all(resourceDir)
-    os.copy(libraries.head, resourceDir / System.mapLibraryName("isl"))
+    os.copy(library, resourceDir / name)
     Seq(PathRef(Task.dest))
   }
 
@@ -200,8 +197,13 @@ object `package` extends ScalaModule with IslPublishModule {
   /** Hand-written JVM resources: GraalVM Native Image's class initialization settings. */
   def jvmResources = Task.Source(moduleDir / "resources-jvm")
 
+  // The packaging job merges the resource trees produced by all matrix runners.
+  def stagedLibraries = Task.Sources("native-libs")
+
   def resources = Task {
-    super.resources() ++ nativeResources() ++ Seq(jvmResources(), PathRef(bindings().path / "jvm-resources"))
+    val staged = stagedLibraries().filter(dir => os.isDir(dir.path / "native"))
+    val libraries = if (staged.nonEmpty) staged else nativeResources()
+    super.resources() ++ libraries ++ Seq(jvmResources(), PathRef(bindings().path / "jvm-resources"))
   }
 
   def munit = mvn"org.scalameta::munit::1.3.6"

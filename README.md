@@ -22,9 +22,12 @@ This project is in an **experimental state**, is **not intended for serious or p
 
 ## Platforms
 
+ScalaISL targets Linux x86-64 and macOS on Apple Silicon (aarch64).
+The bundled macOS library targets macOS 13 and later. Use an ARM64 JDK on Apple Silicon.
+
 | Platform | Requirements | ISL library |
 |---|---|---|
-| JVM | JDK 22 or later | Bundled Linux x86-64 `libisl.so`, extracted on first use |
+| JVM | JDK 22 or later | Bundled `libisl.so` or `libisl.dylib`, extracted on first use |
 | GraalVM Native Image | Tested with GraalVM CE for JDK 25; no configuration | Bundled, kept as an image resource |
 | Scala Native 0.5 | None | Compiled from bundled C sources when the application is linked |
 
@@ -44,15 +47,13 @@ This project is in an **experimental state**, is **not intended for serious or p
   into the application like its own native code. An application's first link
   compiles ISL (a few seconds; cached afterwards), with the optimisation level
   of its build mode: unoptimised in debug builds, `-O2` or `-O3` in release
-  builds. ISL's configuration headers hold only checks common to POSIX systems
-  with clang; only Linux x86-64 has been tested.
+  builds.
 
 ## Current limitations
 
 - The public mapping report still identifies declarations that need bespoke
   wrappers, such as by-value `isl_maybe_*` structs and consuming types without
   a native copy operation.
-- Distribution beyond linux-x86 has not been validated.
 - Callbacks need ISL's `void *user` argument to reach their Scala closure.
   Functions whose callback has none, such as `isl_id_set_free_user`, are
   reported in the generation report and absent from the Scala API.
@@ -83,9 +84,9 @@ The build downloads the official ISL 0.28 release archive from
 [`libisl.sourceforge.io`](https://libisl.sourceforge.io/isl-0.28.tar.gz) and
 builds it locally. The Scala/libclang generator parses this downloaded source
 tree directly; the source tree is never patched or modified.
-The currently published artifact bundles a Linux x86-64 native library using
-ISL's `imath-32` backend, so consumers do not need a system ISL or GMP
-installation.
+Both platforms use ISL's `imath-32` backend, so consumers need neither a system
+ISL installation nor GMP. To build on macOS, install the Xcode Command Line
+Tools (`xcode-select --install`) and an ARM64 JDK 22 or later.
 
 ```bash
 ./mill compile
@@ -125,8 +126,23 @@ Generated sources live only in Mill task output (`out/bindings.dest`). They are 
 from the downloaded ISL sources and are not committed.
 
 ### Publish locally
-to build and use as a dependency locally, e.g. try it out on non-linux and/or non-x86.
+
+By default, local JVM builds bundle only the host library.
 
 ```bash
 ./mill publishLocal
 ```
+
+### Package both platforms
+
+Each entry in the publishing matrix builds and tests ScalaISL, then uploads
+its JVM native resources. A separate job merges the uploads into
+`native-libs/native/` and packages both `libisl.so` and `libisl.dylib` in
+one JVM jar. Scala Native bundles C sources and needs no extra library.
+
+To reproduce this locally, run `./mill nativeResources` at the same revision
+on both platforms. Copy the contents of both `out/nativeResources.dest/`
+directories into `native-libs/` on the packaging machine, preserving the
+`native/` subdirectory. Run `./mill jar`. While `native-libs/native/` exists,
+Mill uses its contents as the complete set of JVM native libraries. Remove
+the staging directory to resume host-only builds.
