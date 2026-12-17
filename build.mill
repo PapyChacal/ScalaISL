@@ -5,6 +5,7 @@ import mill.util.VcsVersion
 import mill.scalalib.publish.{PomSettings, License, VersionControl, Developer}
 
 import os._
+import com.github.papychacal.isl.internal.NativePlatform
 
 /** Publication settings shared by the JVM and Scala Native artifacts. */
 trait IslPublishModule extends SonatypeCentralPublishModule {
@@ -58,7 +59,7 @@ object `package` extends ScalaModule with IslPublishModule {
   }
 
   /** Shared sources, then the JVM (FFM) raw layer. */
-  override def sources = Task.Sources("src", "src-jvm")
+  override def sources = Task.Sources("src", "src-jvm", "mill-build/src/NativePlatform.scala")
 
   /** FFM calls are restricted methods; this silences the JDK's warnings when running tests. */
   override def forkArgs = Seq("--enable-native-access=ALL-UNNAMED")
@@ -85,14 +86,18 @@ object `package` extends ScalaModule with IslPublishModule {
 
   def numThreads = java.lang.Thread.activeCount()
 
-  // Use the UCRT64 toolchain only for ISL. Scala Native and GraalVM use the
+  // Use the MSYS2 toolchain only for ISL. Scala Native and GraalVM use the
   // runner's normal Windows LLVM and Visual Studio tools.
   def windows = System.mapLibraryName("isl") == "isl.dll"
 
   def msys(script: String, args: String*) = {
     val root = os.Path(sys.env.getOrElse("MSYS2_ROOT", "C:/msys64"))
+    val toolchain = if (NativePlatform.current == "windows-aarch64")
+      "export PATH=/clangarm64/bin:/usr/bin CC=clang CXX=clang++"
+    else
+      "export PATH=/ucrt64/bin:/usr/bin CC=gcc CXX=g++"
     os.proc(root / "usr" / "bin" / "bash.exe", "-ec",
-      "export PATH=/ucrt64/bin:/usr/bin\n" + script, "scalaisl", args)
+      toolchain + "\n" + script, "scalaisl", args)
   }
 
   def compileISL = Task {
@@ -109,7 +114,7 @@ object `package` extends ScalaModule with IslPublishModule {
           |make gitversion.h
           |make -j"$(nproc)" CFLAGS=-O2 libisl.la
           |mkdir -p install/lib
-          |gcc -shared -static-libgcc -o install/lib/isl.dll free.c -Wl,--export-all-symbols \
+          |"$CC" -shared -static-libgcc -o install/lib/isl.dll free.c -Wl,--export-all-symbols \
           |  -Wl,--whole-archive .libs/libisl.a -Wl,--no-whole-archive -lm
           |""".stripMargin, (configure_path.toString +: options)*)
         .call(cwd = Task.dest, stdout = os.Inherit, stderr = os.Inherit)
@@ -128,7 +133,7 @@ object `package` extends ScalaModule with IslPublishModule {
     val name = System.mapLibraryName("isl")
     // Resolve the unversioned symlink installed by libtool on both Linux and macOS.
     val library = os.Path((compileISL().path / "install" / "lib" / name).toNIO.toRealPath())
-    val resourceDir = Task.dest / "native"
+    val resourceDir = Task.dest / "native" / NativePlatform.current
     os.makeDir.all(resourceDir)
     os.copy(library, resourceDir / name)
     Seq(PathRef(Task.dest))
@@ -248,6 +253,7 @@ object `package` extends ScalaModule with IslPublishModule {
   def munit = mvn"org.scalameta::munit::1.3.6"
 
   object test extends ScalaTests with TestModule.Munit {
+    override def sources = Task.Sources("src", "src-jvm")
     override def mvnDeps = super.mvnDeps() ++ Seq(
       build.munit
     )

@@ -15,16 +15,42 @@ jobs:
       strategy:
         fail-fast: false
         matrix:
+          os: [linux, macos, windows]
+          arch: [x86_64, aarch64]
           include:
-            - platform: linux-x86_64
-              runner: ubuntu-latest
-              mill: ./mill
-            - platform: macos-aarch64
-              runner: macos-15
-              mill: ./mill
-            - platform: windows-x86_64
-              runner: windows-2022
+            - mill: ./mill
+              graal: true
+            - os: windows
               mill: ./mill.bat
+            - os: linux
+              arch: x86_64
+              runner: ubuntu-latest
+              package: true
+            - os: linux
+              arch: aarch64
+              runner: ubuntu-24.04-arm
+            # GraalVM 25 lacks FFM support on Intel macOS and Windows ARM64.
+            - os: macos
+              arch: x86_64
+              runner: macos-15-intel
+              graal: false
+            - os: macos
+              arch: aarch64
+              runner: macos-15
+            - os: windows
+              arch: x86_64
+              runner: windows-2022
+              msvc: x64
+              msystem: UCRT64
+              compiler: mingw-w64-ucrt-x86_64-gcc
+            - os: windows
+              arch: aarch64
+              runner: windows-11-arm
+              graal: false
+              msvc: arm64
+              msystem: CLANGARM64
+              compiler: mingw-w64-clang-aarch64-clang
+      name: Test (${{ matrix.os }}-${{ matrix.arch }})
       runs-on: ${{ matrix.runner }}
       steps:
         - uses: actions/checkout@v7
@@ -41,8 +67,8 @@ jobs:
           if: runner.os == 'Windows'
           id: msys2
           with:
-            msystem: UCRT64
-            install: make diffutils mingw-w64-ucrt-x86_64-gcc
+            msystem: ${{ matrix.msystem }}
+            install: make diffutils ${{ matrix.compiler }}
 
         - name: Configure Windows toolchains
           if: runner.os == 'Windows'
@@ -50,6 +76,8 @@ jobs:
 
         - uses: ilammy/msvc-dev-cmd@v1
           if: runner.os == 'Windows'
+          with:
+            arch: ${{ matrix.msvc }}
 
         - name: Test
           run: ${{ matrix.mill }} test
@@ -58,23 +86,24 @@ jobs:
           run: ${{ matrix.mill }} native.test
 
         - name: Test (GraalVM Native Image, build-time initialization)
+          if: matrix.graal
           run: ${{ matrix.mill }} graal.nativeRun
 
         - uses: actions/upload-artifact@v4
           with:
-            name: isl-${{ matrix.platform }}
+            name: isl-${{ matrix.os }}-${{ matrix.arch }}
             path: out/nativeResources.dest/
             if-no-files-found: error
 
         # Preserve timestamps, permissions and symlinks, but leave out daemon state and tests.
         - name: Archive Mill outputs for packaging
-          if: matrix.platform == 'linux-x86_64'
+          if: matrix.package
           run: |
             tar --exclude='out/mill-*' --exclude=out/test --exclude=out/native/test \
               --exclude=out/graal -cf mill-out.tar out
 
         - uses: actions/upload-artifact@v4
-          if: matrix.platform == 'linux-x86_64'
+          if: matrix.package
           with:
             name: mill-out
             path: mill-out.tar

@@ -82,7 +82,7 @@ object Checks:
     assert(metadata.contains(""""returnType": "jint", "parameterTypes": ["void*", "jint", "jlong"]"""))
     assert(metadata.contains(""""returnType": "jlong", "parameterTypes": ["void*", "jlong", "jlong"]"""))
     assert(metadata.contains("\"upcalls\""))
-    assert(metadata.contains("{ \"glob\": \"native/*\" }"))
+    assert(metadata.contains("{ \"glob\": \"native/*/*\" }"))
     assert(!combined.contains("NativeLibraryResource"))
     assert(!combined.contains("cleaner.register"))
     assert(!combined.contains("opaque type IslSize"))

@@ -61,10 +61,14 @@ class LifetimeSuite extends IslSuite:
 
   islTest("releases run on the thread calling ISL, not the cleaner thread") {
     val releasedOn = java.util.concurrent.ConcurrentLinkedQueue[Thread]()
-    def drop(): Unit =
+    // Scala Native scans stacks conservatively. Let the allocating thread exit
+    // so a stale reference cannot keep this particular dummy handle alive.
+    val allocator = Thread(() => {
       NativeHandle.owned(null, _ => releasedOn.add(Thread.currentThread))
       ()
-    drop()
+    })
+    allocator.start()
+    allocator.join()
     eventually(
       !releasedOn.isEmpty, {
         assert(releasedOn.isEmpty, "release ran outside an ISL call")

@@ -1,5 +1,6 @@
 package com.github.papychacal.isl.unsafe
 
+import com.github.papychacal.isl.internal.NativePlatform
 import java.lang.foreign.{Arena, FunctionDescriptor, Linker, MemorySegment, SymbolLookup}
 import java.lang.foreign.ValueLayout.{ADDRESS, JAVA_INT}
 import java.lang.invoke.{MethodHandle, MethodHandles}
@@ -30,7 +31,7 @@ private[isl] object NativeLibrary:
   private val linker = Linker.nativeLinker()
   private val libraryName = System.mapLibraryName("isl")
   val cLong = linker.canonicalLayouts().get("long")
-  private val resource = s"/native/$libraryName"
+  private val resource = s"/native/${NativePlatform.current}/$libraryName"
 
   private lazy val extractedLibrary: Path =
     val input = Option(getClass.getResourceAsStream(resource)).getOrElse {

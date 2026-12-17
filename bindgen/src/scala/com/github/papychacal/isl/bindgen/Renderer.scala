@@ -368,7 +368,7 @@ object ScalaRenderer:
     }
     s"""{
        |  "resources": [
-       |    { "glob": "native/*" }
+       |    { "glob": "native/*/*" }
        |  ],
        |  "reflection": [
        |    {

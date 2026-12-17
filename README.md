@@ -22,17 +22,23 @@ This project is in an **experimental state**, is **not intended for serious or p
 
 ## Platforms
 
-ScalaISL targets Linux x86-64, macOS on Apple Silicon (aarch64), and Windows x64.
-The bundled macOS library targets macOS 13 and later. Use an ARM64 JDK on Apple Silicon.
+| OS and architecture | JVM (JDK 22+) | Scala Native 0.5 | GraalVM Native Image (JDK 25) |
+|---|:---:|:---:|:---:|
+| Linux x86-64 | Yes | Yes | Yes |
+| Linux ARM64 | Yes | Yes | Yes |
+| macOS x86-64 (Intel) | Yes | Yes | **No** |
+| macOS ARM64 (Apple Silicon) | Yes | Yes | Yes |
+| Windows x86-64 | Yes | Yes | Yes |
+| Windows ARM64 | Yes | Yes | **No** |
 
-| Platform | Requirements | ISL library |
-|---|---|---|
-| JVM | JDK 22 or later | Bundled `libisl.so`, `libisl.dylib`, or `isl.dll`, extracted on first use |
-| GraalVM Native Image | Tested with GraalVM CE for JDK 25; no configuration | Bundled, kept as an image resource |
-| Scala Native 0.5 | None | Compiled from bundled C sources when the application is linked |
+ScalaISL cannot use GraalVM Native Image on **Intel macOS** or **Windows ARM64**
+because [GraalVM 25 lacks FFM support on those targets](https://www.graalvm.org/jdk25/reference-manual/native-image/native-code-interoperability/ffm-api/#foreign-functions).
+
+Use a JDK matching the target architecture. The macOS libraries target macOS 13 and later.
 
 - **JVM**: calls go through Java's Foreign Function & Memory (FFM) API, with no
-  runtime dependency. The JDK warns about restricted methods unless the
+  runtime dependency. ScalaISL extracts the bundled library on first use.
+  The JDK warns about restricted methods unless the
   application runs with `--enable-native-access=ALL-UNNAMED`.
 - **GraalVM Native Image**: the jar ships
   `META-INF/native-image/io.github.papychacal/scalaisl/reachability-metadata.json`,
@@ -49,7 +55,7 @@ The bundled macOS library targets macOS 13 and later. Use an ARM64 JDK on Apple 
   of its build mode: unoptimised in debug builds, `-O2` or `-O3` in release
   builds.
 
-On Windows x64, ISL parameters and results of type C `long` and `unsigned long`
+On both Windows architectures, ISL parameters and results of type C `long` and `unsigned long`
 use 32 bits. ScalaISL exposes them as Scala `Long` on all platforms. On Windows,
 arguments keep their low 32 bits. Use `Val("4294967296")` for integers outside
 the range of C `long`. The `size_t` and `long long` types remain 64-bit.
@@ -91,22 +97,29 @@ builds it locally. The Scala/libclang generator parses this downloaded source
 tree directly; the source tree is never patched or modified.
 All platforms use ISL's `imath-32` backend, so consumers need neither a system
 ISL installation nor GMP. To build on macOS, install the Xcode Command Line
-Tools (`xcode-select --install`) and an ARM64 JDK 22 or later.
+Tools (`xcode-select --install`) and JDK 22 or later.
 
 ```bash
 ./mill compile
 ```
 
-On Windows x64, use an x64 Visual Studio developer shell with LLVM on
-`PATH` and [MSYS2](https://www.msys2.org/) installed. In the MSYS2 UCRT64
-shell, install `make`, `diffutils`, and `mingw-w64-ucrt-x86_64-gcc` with
-`pacman -S`. If MSYS2 is installed outside `C:\msys64`, set `MSYS2_ROOT`
-to its installation directory. Run the Mill commands in the developer
-shell using `.\mill.bat` in place of `./mill`.
+On Windows, use a Visual Studio developer shell for your architecture with
+LLVM on `PATH`. Install [MSYS2](https://www.msys2.org/) and run the command
+for your target in the corresponding MSYS2 shell.
+
+| Target | MSYS2 shell | Install command |
+|---|---|---|
+| x86-64 | UCRT64 | `pacman -S make diffutils mingw-w64-ucrt-x86_64-gcc` |
+| ARM64 | CLANGARM64 | `pacman -S make diffutils mingw-w64-clang-aarch64-clang` |
+
+If MSYS2 is installed outside `C:\msys64`, set `MSYS2_ROOT` to its installation
+directory. Run the Mill commands in the developer shell using `.\mill.bat`
+in place of `./mill`.
 
 ### Run the tests
 
-The same suites run on each platform.
+CI runs JVM and Scala Native tests on all six targets. It runs Native Image
+tests where [GraalVM 25 supports FFM downcalls and upcalls](https://www.graalvm.org/jdk25/reference-manual/native-image/native-code-interoperability/ffm-api/#foreign-functions).
 
 ```bash
 ./mill test                # JVM
@@ -147,14 +160,26 @@ By default, local JVM builds bundle only the host library.
 
 ### Package all platforms
 
-Each entry in the publishing matrix builds and tests ScalaISL, then uploads
-its JVM native resources. A separate job merges the uploads into
-`native-libs/native/` and packages `libisl.so`, `libisl.dylib`, and `isl.dll` in
-one JVM jar. Scala Native bundles C sources and needs no extra library.
+Each matrix job uploads a resource tree under `native/<os>-<arch>/`.
+Mill and the JVM loader use the same platform names. For example, Linux
+x86-64 and Linux ARM64 can each supply a `libisl.so` without overwriting
+one another. The current matrix packages these paths in one JVM jar.
+
+```text
+native/linux-x86_64/libisl.so
+native/linux-aarch64/libisl.so
+native/macos-x86_64/libisl.dylib
+native/macos-aarch64/libisl.dylib
+native/windows-x86_64/isl.dll
+native/windows-aarch64/isl.dll
+```
+
+GraalVM includes the same resources. Scala Native bundles C sources and
+needs no extra library.
 
 To reproduce this locally, run `./mill nativeResources` at the same revision
 on each platform. Copy the contents of all `out/nativeResources.dest/`
-directories into `native-libs/` on the packaging machine, preserving the
-`native/` subdirectory. Run `./mill jar`. While `native-libs/native/` exists,
+directories into `native-libs/` on the packaging machine, preserving each
+`native/<os>-<arch>/` directory. Run `./mill jar`. While `native-libs/native/` exists,
 Mill uses its contents as the complete set of JVM native libraries. Remove
 the staging directory to resume host-only builds.
