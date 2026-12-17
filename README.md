@@ -99,7 +99,7 @@ The same suites run on each platform.
 ```bash
 ./mill test                # JVM
 ./mill native.test         # Scala Native
-./mill graal.nativeRun     # GraalVM Native Image (downloads GraalVM CE)
+./mill graal.nativeRun     # GraalVM Native Image with build-time initialization
 ```
 
 `graal` takes JUnit's reflection metadata from the GraalVM tracing agent. It

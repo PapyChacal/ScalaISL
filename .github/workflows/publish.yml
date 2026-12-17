@@ -38,11 +38,8 @@ jobs:
         - name: Test (Scala Native)
           run: ./mill native.test
 
-        - name: Test (GraalVM Native Image)
-          run: ./mill graal.nativeRun
-
         - name: Test (GraalVM Native Image, build-time initialization)
-          run: ./mill graal.buildTimeInit.nativeRun
+          run: ./mill graal.nativeRun
 
         - uses: actions/upload-artifact@v4
           with:
@@ -50,14 +47,32 @@ jobs:
             path: out/nativeResources.dest/
             if-no-files-found: error
 
+        # Preserve timestamps, permissions and symlinks, but leave out daemon state and tests.
+        - name: Archive Mill outputs for packaging
+          if: matrix.platform == 'linux-x86_64'
+          run: |
+            tar --exclude='out/mill-*' --exclude=out/test --exclude=out/native/test \
+              --exclude=out/graal -cf mill-out.tar out
+
+        - uses: actions/upload-artifact@v4
+          if: matrix.platform == 'linux-x86_64'
+          with:
+            name: mill-out
+            path: mill-out.tar
+            retention-days: 1
+
     package:
       needs: test
       runs-on: ubuntu-latest
       steps:
         - uses: actions/checkout@v7
 
-        - name: Install Linux dependencies
-          run: sudo apt install -y autoconf automake curl libtool llvm libclang-dev
+        - uses: actions/download-artifact@v4
+          with:
+            name: mill-out
+
+        - name: Restore Mill outputs
+          run: tar -xf mill-out.tar
 
         - uses: actions/download-artifact@v4
           with:

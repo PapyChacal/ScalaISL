@@ -247,19 +247,6 @@ object `package` extends ScalaModule with IslPublishModule {
    * the metadata ScalaISL ships in its jar, as a consumer's image would.
    */
   object graal extends ScalaModule with NativeImageModule {
-    /**
-     * The same tests in an image that initializes every class at build time, as some applications do.
-     * ScalaISL's `native-image.properties` must keep its own classes at run time.
-     */
-    object buildTimeInit extends ScalaModule with NativeImageModule {
-      override def scalaVersion = build.scalaVersion()
-      override def jvmVersion = graal.jvmVersion()
-      override def moduleDeps = Seq(graal)
-      override def mainClass = graal.mainClass()
-      override def forkArgs = build.forkArgs()
-      override def nativeImageOptions = Task { graal.nativeImageOptions() ++ Seq("--initialize-at-build-time") }
-    }
-
     override def scalaVersion = build.scalaVersion()
     override def jvmVersion = "graalvm-community:25"
     override def moduleDeps = Seq(build.test)
@@ -290,6 +277,8 @@ object `package` extends ScalaModule with IslPublishModule {
     override def nativeImageOptions = Task {
       Seq(
         "--enable-native-access=ALL-UNNAMED",
+        // Exercise the runtime initialization exceptions in native-image.properties.
+        "--initialize-at-build-time",
         s"-H:ConfigurationFileDirectories=${agentMetadata().path}"
       )
     }
